@@ -45,6 +45,10 @@ Added 25 December 2026, still before any score was viewed. All use the frozen ch
 
 Validation scores showed B (calendar only) ahead of C (calendar and weather) at every horizon for LightGBM. Comparing occupancy only on top of weather could therefore understate it. One **secondary** comparison was added: B plus the chosen occupancy estimate against B. The primary comparison and selection rules did not change.
 
+The first transfer rehearsal was discarded. Each row was scaled by its previous-day mean, and the lecture building reads zero for about 60% of the training period, so near-zero days produced relative targets up to 675 and corrupted every pooled model. Rows are now weighted by their squared scale, which makes the fit minimise Wh error, and transfer uses the LightGBM form chosen for each horizon. The discarded results are kept locally in `transfer-validation-flawed-scaling`.
+
+Because the lecture building's many zero readings make its percentages fragile, the primary comparison is also reported without it as a sensitivity check.
+
 ## Known limits
 
 - With seven buildings the smallest possible two-sided p-value is 0.016, which becomes 0.0625 after Holm correction over four horizons. Corrected significance at 0.05 is therefore not reachable. Effect sizes and consistency matter more than p-values.

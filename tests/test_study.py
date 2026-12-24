@@ -99,7 +99,7 @@ def test_transfer_excludes_target_labels_and_respects_the_day_budget(tmp_path, m
     monkeypatch.setattr(
         lightgbm.LGBMRegressor,
         "fit",
-        lambda self, x, y: (fitted.append(len(y)), original(self, x, y))[1],
+        lambda self, x, y, **kw: (fitted.append(len(y)), original(self, x, y, **kw))[1],
     )
     study.run_transfer_group(str(tmp_path), "acb", "1h", ("C",), "validation", 1)
     assert fitted == [400, 400 + 144, 144]
@@ -155,10 +155,16 @@ def test_test_rows_stay_locked_until_every_study_is_rehearsed(tmp_path):
                 building, horizon, model, features, seed = (name.split("-") + [""] * 5)[:5]
                 study.json_dump(
                     {"building": building, "horizon": horizon, "model": model,
-                     "features": features, "seed": 17, "split": "validation", "mae": 9.0},
+                     "features": features, "seed": 17, "split": "validation", "mae": 9.0,
+                     "days": 0, "scores": {"zero_shot": {"mae": 9.0}}},
                     path,
                 )  # fmt: skip
     assert study.require_ready(tmp_path)["status"] == "frozen"
+    for path in (tmp_path / "transfer-validation").glob("*-1h-*.json"):
+        row = json.loads(path.read_text())
+        study.json_dump({**row, "scores": {"zero_shot": {"mae": 400.0}}}, path)
+    with pytest.raises(DataValidationError, match="times the naive error"):
+        study.require_ready(tmp_path)
 
 
 def test_holm_adjustment():
@@ -184,3 +190,18 @@ def test_comparison_reports_direction_and_summarizes_each_horizon(tmp_path):
         assert row["mean_change_percent"] == pytest.approx(-50)
         assert row["buildings_improved"] == 7
         assert row["per_building"][0]["paired"]["block_days"] == 1
+
+
+@pytest.mark.parametrize("change", [True, False])
+def test_nearly_switched_off_days_cannot_dominate_a_pooled_fit(change):
+    part, _ = partition()
+    part.history["energy"][:50] = 0.0
+    rows = study._relative(part, "C", change)
+    assert np.abs(rows["y"][:50]).max() > 50
+    # Weighted error equals Wh error up to one constant for the whole building.
+    in_wh = rows["y"] * rows["scale"] + rows["base"]
+    np.testing.assert_allclose(in_wh, part.target)
+    np.testing.assert_allclose(
+        rows["weight"] * rows["y"] ** 2,
+        ((part.target - rows["base"]) / rows["scale"].mean()) ** 2,
+    )

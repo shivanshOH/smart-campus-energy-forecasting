@@ -383,22 +383,32 @@ def run_group(root: str, building: str, horizon: str, models: tuple[str, ...],
     return done
 
 
-def _relative(part: Partition, name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _relative(part: Partition, name: str, change: bool) -> dict[str, np.ndarray]:
     """Express energy relative to each row's own previous-day mean.
 
     Buildings differ greatly in size; this uses only readings available at issue.
+    ``weight`` turns the squared relative error back into squared Wh error for a
+    building of average size one, so near-zero days cannot dominate a pooled fit.
     """
-    scale = np.maximum(part.history["energy"].astype(float).mean(axis=1), 1.0)
-    changed = Partition(
+    energy = part.history["energy"].astype(float)
+    scale = np.maximum(energy.mean(axis=1), 1.0)
+    base = energy[:, 0] if change else np.zeros(len(part))
+    scaled = Partition(
         part.building,
-        {**part.history, "energy": (part.history["energy"] / scale[:, None]).astype(np.float32)},
+        {**part.history, "energy": (energy / scale[:, None]).astype(np.float32)},
         part.future, part.target, part.issue, part.target_time,
     )  # fmt: skip
-    return changed.features(name), part.target / scale, scale
+    return {
+        "x": scaled.features(name),
+        "y": (part.target - base) / scale,
+        "weight": (scale / scale.mean()) ** 2,
+        "scale": scale,
+        "base": base,
+    }
 
 
 def run_transfer_group(root: str, building: str, horizon: str, sets: tuple[str, ...],
-                       split: str, threads: int) -> list:  # fmt: skip
+                       split: str, threads: int, model: str = "lightgbm_change") -> list:  # fmt: skip
     """Hold out one building; adapt with its last k labelled training days."""
     from lightgbm import LGBMRegressor
 
@@ -422,35 +432,35 @@ def run_transfer_group(root: str, building: str, horizon: str, sets: tuple[str, 
             part = load_partition(root, other, horizon, "train")
             others.append(part.take(part.target_time <= cutoff))
 
-    def fit(x, y):
+    change = model == "lightgbm_change"
+
+    def fit(*rows):
+        x, y, weight = (np.concatenate([r[k] for r in rows]) for k in ("x", "y", "weight"))
         return LGBMRegressor(
             n_estimators=100, learning_rate=0.05, num_leaves=31, random_state=SEEDS[0],
             verbosity=-1, n_jobs=threads, deterministic=True, force_col_wise=True,
-        ).fit(x, y)  # fmt: skip
+        ).fit(x, y, sample_weight=weight)  # fmt: skip
 
     for name in sets:
         wanted = [days for n, days in names if n == name]
         if not wanted:
             continue
-        source = [_relative(part, name) for part in others]
-        source_x = np.concatenate([s[0] for s in source])
-        source_y = np.concatenate([s[1] for s in source])
-        test_x, _, test_scale = _relative(evaluate, name)
+        source = [_relative(part, name, change) for part in others]
+        unseen = _relative(evaluate, name, change)
         for days in wanted:
             # Labels fall inside the k-day budget; earlier readings are input context.
             local = own.take(own.target_time > cutoff - pd.Timedelta(days=days))
             variants = {}
             started = time.perf_counter()
             if days == 0:
-                variants["zero_shot"] = fit(source_x, source_y)
+                variants["zero_shot"] = fit(*source)
             elif len(local) >= 40:
-                x, y, _ = _relative(local, name)
-                variants["few_shot"] = fit(
-                    np.concatenate([source_x, x]), np.concatenate([source_y, y])
-                )
-                variants["local_only"] = fit(x, y)
+                labelled = _relative(local, name, change)
+                variants["few_shot"] = fit(*source, labelled)
+                variants["local_only"] = fit(labelled)
             predictions = {
-                k: m.booster_.predict(test_x) * test_scale for k, m in variants.items()
+                k: m.booster_.predict(unseen["x"]) * unseen["scale"] + unseen["base"]
+                for k, m in variants.items()
             }
             stem = result_stem(root, f"transfer-{split}", f"{building}/{horizon}/{name}/{days}")
             stem.parent.mkdir(parents=True, exist_ok=True)
@@ -700,7 +710,8 @@ def final_calls(root: str, selection: dict, split: str, threads: int) -> list[tu
             (root, b, h, LEARNED_MODELS, ("C",), seeds, split, threads) for h, b in cells
         ]),
         ("Unseen buildings", run_transfer_group, [
-            (root, b, h, ("C", chosen[h]["estimator"]), split, threads) for h, b in cells
+            (root, b, h, ("C", chosen[h]["estimator"]), split, threads, chosen[h]["model"])
+            for h, b in cells
         ]),
         ("Uncertainty", extras.run_quantiles, [
             (root, b, h, ("C", chosen[h]["estimator"]), split, threads) for h, b in cells
@@ -744,6 +755,24 @@ def expected_results(selection: dict, split: str) -> dict[str, set[str]]:
     return folders
 
 
+def implausible_transfer(root: Path, limit: float = 3.0) -> list[str]:
+    """Average errors several times a naive rule indicate a broken method, not a finding."""
+    scores = collect(root / "validation")
+    naive = scores[scores.model.isin(NAIVE_MODELS)].groupby(["building", "horizon"]).mae.min()
+    ratios: dict[tuple, list] = {}
+    for row in collect(root / "transfer-validation").to_dict("records"):
+        for setting, metrics in row["scores"].items():
+            key = (row["horizon"], setting, row["days"])
+            ratios.setdefault(key, []).append(
+                metrics["mae"] / naive[row["building"], row["horizon"]]
+            )
+    return [
+        f"Transfer {'/'.join(map(str, key))} averages {np.mean(values):.1f} times the naive error"
+        for key, values in ratios.items()
+        if np.mean(values) > limit
+    ]
+
+
 def check_readiness(root: Path) -> dict:
     """Everything that must hold before the test period may be opened."""
     selection = read_selection(root)
@@ -756,6 +785,8 @@ def check_readiness(root: Path) -> dict:
     for horizon, frozen in selection["per_horizon"].items():
         if any(current[horizon][k] != frozen[k] for k in ("model", "estimator")):
             problems.append(f"The frozen choice for {horizon} no longer follows from the scores")
+    if not problems:
+        problems = implausible_transfer(root)
     return {"ready": not problems, "problems": problems}
 
 
