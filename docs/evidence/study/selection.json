@@ -1,0 +1,67 @@
+{
+  "frozen_at": "2026-12-24T19:19:20.235277+00:00",
+  "per_horizon": {
+    "10m": {
+      "estimator": "E2",
+      "estimator_ratios": {
+        "E1": 1.1466909007788157,
+        "E2": 1.129486114289376
+      },
+      "model": "lightgbm_change",
+      "model_ratios_on_C": {
+        "decode_lstm": 3.0071019416453333,
+        "lightgbm": 1.1940070945623837,
+        "lightgbm_change": 1.1158326638959637,
+        "random_forest": 1.3497512840453518,
+        "ridge": 1.4263840054880272
+      }
+    },
+    "1h": {
+      "estimator": "E2",
+      "estimator_ratios": {
+        "E1": 0.7872975392697009,
+        "E2": 0.7862128194680782
+      },
+      "model": "lightgbm_change",
+      "model_ratios_on_C": {
+        "decode_lstm": 1.1589007801494335,
+        "lightgbm": 0.9007335013793877,
+        "lightgbm_change": 0.8002918748576641,
+        "random_forest": 0.903879465704564,
+        "ridge": 1.159319372986541
+      }
+    },
+    "24h": {
+      "estimator": "E2",
+      "estimator_ratios": {
+        "E1": 0.6171984519059789,
+        "E2": 0.6161869630502356
+      },
+      "model": "lightgbm",
+      "model_ratios_on_C": {
+        "decode_lstm": 0.8623325000765727,
+        "lightgbm": 0.610787701562385,
+        "lightgbm_change": 0.648288715323222,
+        "random_forest": 0.6137045515470085,
+        "ridge": 0.7474366867212981
+      }
+    },
+    "6h": {
+      "estimator": "E1",
+      "estimator_ratios": {
+        "E1": 0.5482873595036465,
+        "E2": 0.5534859305794555
+      },
+      "model": "lightgbm_change",
+      "model_ratios_on_C": {
+        "decode_lstm": 0.6478146038507386,
+        "lightgbm": 0.5858992431129103,
+        "lightgbm_change": 0.5531432604665888,
+        "random_forest": 0.6000854166618377,
+        "ridge": 0.6685241911134003
+      }
+    }
+  },
+  "rules": "docs/STUDY_PROTOCOL.md",
+  "status": "frozen"
+}

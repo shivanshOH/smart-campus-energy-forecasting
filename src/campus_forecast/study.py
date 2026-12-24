@@ -58,6 +58,11 @@ FEATURE_SETS = {
     "E2": (("energy", *WEATHER, *CALENDAR), True, "E2"),
     "F": (("energy", *WEATHER, *CALENDAR), True, "F"),
 }
+# Added after validation, before testing: occupancy without weather, compared with B.
+WEATHER_FREE_SETS = {
+    "B+E1": (("energy", *CALENDAR), True, "E1"),
+    "B+E2": (("energy", *CALENDAR), True, "E2"),
+}
 NAIVE_MODELS = ("persistence", "seasonal_naive")
 FAST_MODELS = ("ridge", "lightgbm", "lightgbm_change")
 SEEDED_MODELS = ("random_forest", "decode_lstm")
@@ -98,7 +103,7 @@ class Partition:
         )
 
     def features(self, name: str) -> np.ndarray:
-        columns, calendar, occupancy = FEATURE_SETS[name]
+        columns, calendar, occupancy = (FEATURE_SETS | WEATHER_FREE_SETS)[name]
         blocks = [self.history[column] for column in columns]
         if calendar:
             blocks += [self.future[column] for column in CALENDAR]
@@ -298,7 +303,7 @@ def _lstm(train, evaluate, stopping, name, seed, threads) -> np.ndarray:
     if stopping is None:
         raise DataValidationError("The LSTM needs separate rows for early stopping")
     torch.set_num_threads(threads)
-    columns, calendar, occupancy = FEATURE_SETS[name]
+    columns, calendar, occupancy = (FEATURE_SETS | WEATHER_FREE_SETS)[name]
     future = [*(CALENDAR if calendar else ()), *([occupancy] if occupancy else [])]
 
     def sequence(part):
@@ -579,14 +584,16 @@ def summarize_stage(root: Path, stage: str) -> dict:
         seeds = tuple(sorted(int(seed) for seed in group.seed.unique()))
         available = group.groupby("features").size()
         complete = set(available[available == len(BUILDINGS) * len(seeds)].index)
-        if "C" not in complete:
-            continue
-        for candidate in sorted(complete - {"C"}):
-            table = compare_sets(root, stage, horizon, model, "C", candidate, seeds)
+        pairs = [("C", name) for name in sorted(complete - {"C", *WEATHER_FREE_SETS})]
+        pairs += [("B", name) for name in sorted(complete & set(WEATHER_FREE_SETS))]
+        for baseline, candidate in pairs:
+            if baseline not in complete:
+                continue
+            table = compare_sets(root, stage, horizon, model, baseline, candidate, seeds)
             change = table.change_percent
             summary["comparisons"].append(
                 {
-                    "horizon": horizon, "model": model, "baseline": "C",
+                    "horizon": horizon, "model": model, "baseline": baseline,
                     "candidate": candidate, "mean_change_percent": float(change.mean()),
                     "buildings_improved": int((change < 0).sum()),
                     "buildings": len(table), "sign_flip_p": sign_flip_p(change),
@@ -638,15 +645,11 @@ def freeze(root: Path, destination: Path) -> dict:
     if path.exists():
         raise DataValidationError("The selection is already frozen; it cannot be changed")
     chosen = choose(collect(root / "validation"))
-    estimators = sorted({row["estimator"] for row in chosen.values()})
     selection = {
         "status": "frozen",
         "frozen_at": pd.Timestamp.now(tz="UTC").isoformat(),
         "rules": "docs/STUDY_PROTOCOL.md",
         "per_horizon": chosen,
-        "models": sorted({row["model"] for row in chosen.values()}),
-        "feature_sets": ["A", "B", "C", "D", *estimators, "F"],
-        "transfer_feature_sets": ["C", *estimators],
     }
     json_dump(selection, path)
     json_dump(selection, destination / "selection.json")
@@ -689,7 +692,8 @@ def final_calls(root: str, selection: dict, split: str, threads: int) -> list[tu
     return [
         ("Forecasts", run_group, [
             (root, b, h, (*NAIVE_MODELS, chosen[h]["model"]),
-             ("A", "B", "C", "D", chosen[h]["estimator"], "F"), seeds, split, threads)
+             ("A", "B", "C", "D", chosen[h]["estimator"], "F",
+              f"B+{chosen[h]['estimator']}"), seeds, split, threads)
             for h, b in cells
         ]),
         ("All models on C", run_group, [
@@ -724,7 +728,7 @@ def expected_results(selection: dict, split: str) -> dict[str, set[str]]:
         estimator = selection["per_horizon"][horizon]["estimator"]
         cell = f"{building}-{horizon}"
         seeds = SEEDS if split == "test" else SEEDS[:1]
-        wanted = {(model, f) for f in ("A", "B", "C", "D", estimator, "F")}
+        wanted = {(model, f) for f in ("A", "B", "C", "D", estimator, "F", f"B+{estimator}")}
         wanted |= {(m, "C") for m in LEARNED_MODELS}
         for m, f in wanted:
             for seed in seeds if m in SEEDED_MODELS else SEEDS[:1]:

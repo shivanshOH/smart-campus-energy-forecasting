@@ -41,6 +41,10 @@ Added 25 December 2026, still before any score was viewed. All use the frozen ch
 - **Explanation:** error increase when a whole input group is shuffled between rows. This describes the model, not cause and effect.
 - **Alerts:** three or more consecutive readings on the same side of the calibrated 10-minute interval. The data has no labelled faults, so only alert counts can be reported, not accuracy.
 
+## Amendment after validation, before testing
+
+Validation scores showed B (calendar only) ahead of C (calendar and weather) at every horizon for LightGBM. Comparing occupancy only on top of weather could therefore understate it. One **secondary** comparison was added: B plus the chosen occupancy estimate against B. The primary comparison and selection rules did not change.
+
 ## Known limits
 
 - With seven buildings the smallest possible two-sided p-value is 0.016, which becomes 0.0625 after Holm correction over four horizons. Corrected significance at 0.05 is therefore not reachable. Effect sizes and consistency matter more than p-values.
