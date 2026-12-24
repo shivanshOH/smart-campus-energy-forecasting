@@ -75,6 +75,39 @@ export type ScenarioResult = {
   difference: number[][];
 };
 
+export type StudyComparison = {
+  horizon: string;
+  model: string;
+  baseline: string;
+  candidate: string;
+  mean_change_percent: number;
+  buildings_improved: number;
+  buildings: number;
+  sign_flip_p: number;
+  holm_p?: number;
+};
+
+export type StudyAlert = { start: string; end: string; readings: number; direction: string };
+
+export type StudyStage = {
+  mean_mae_ratio_to_best_naive: Record<string, number>;
+  primary?: StudyComparison[];
+  comparisons: StudyComparison[];
+  quantiles?: {
+    building: string;
+    horizon: string;
+    features: string;
+    calibrated: Record<string, number | null>;
+    alerts: StudyAlert[] | null;
+  }[];
+};
+
+export type Study = {
+  selection: { per_horizon: Record<string, { model: string; estimator: string }> } | null;
+  validation: StudyStage | null;
+  test: StudyStage | null;
+};
+
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     headers: { "Content-Type": "application/json", ...(options?.headers ?? {}) },
@@ -98,6 +131,7 @@ function post<T>(path: string, body: unknown): Promise<T> {
 }
 
 export const api = {
+  study: () => request<Study>("/api/study"),
   health: () => request<{ status: string; environment: string; version: string }>("/api/health"),
   datasets: () => request<Dataset[]>("/api/datasets"),
   buildings: () => request<Building[]>("/api/buildings"),

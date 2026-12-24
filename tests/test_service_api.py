@@ -378,3 +378,12 @@ def test_explicit_period_preserves_split_boundaries_across_feature_sets(tmp_path
         )
         boundaries.append(split)
     assert all(value == boundaries[0] for value in boundaries)
+
+
+def test_study_endpoint_reports_missing_stages_as_null(tmp_path, monkeypatch) -> None:
+    from campus_forecast.api import main
+
+    monkeypatch.setattr(main.settings, "study_evidence_root", tmp_path)
+    (tmp_path / "selection.json").write_text('{"status": "frozen"}')
+    body = TestClient(app).get("/api/study").json()
+    assert body == {"selection": {"status": "frozen"}, "validation": None, "test": None}

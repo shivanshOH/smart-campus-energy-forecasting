@@ -87,6 +87,7 @@ import {
 
 
 } from "./api";
+import { StudyPage } from "./StudyPage";
 
 
 
@@ -99,6 +100,7 @@ type Page =
 
 
   | "overview"
+  | "study"
 
 
 
@@ -147,6 +149,7 @@ const navigation: { id: Page; label: string; icon: string }[] = [
 
 
   { id: "overview", label: "Overview", icon: "⌂" },
+  { id: "study", label: "Study results", icon: "✓" },
 
 
 
@@ -495,6 +498,7 @@ function App() {
 
 
         {page === "overview" && <Overview buildings={buildings} datasets={datasets} experiments={experiments} />}
+        {page === "study" && <StudyPage />}
 
 
 

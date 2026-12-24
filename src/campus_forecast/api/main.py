@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -723,6 +724,21 @@ def generate_report(request: ReportRequest) -> dict[str, str]:
     output = settings.reports_dir / f"{request.experiment_id}.html"
     path = generate_html_report({**metadata, "metrics": experiment.get("metrics", {})}, output)
     return {"experiment_id": request.experiment_id, "path": str(path)}
+
+
+@app.get("/api/study")
+def study_results() -> dict[str, Any]:
+    """Saved two-stage study results. A stage that has not run is null, never estimated."""
+
+    def read(name: str) -> Any:
+        path = settings.study_evidence_root / f"{name}.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+    return {
+        "selection": read("selection"),
+        "validation": read("validation-summary"),
+        "test": read("test-summary"),
+    }
 
 
 @app.get("/api/reports/{experiment_id}.html")

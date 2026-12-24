@@ -118,4 +118,22 @@ describe("dashboard interactions", () => {
     fireEvent.click(screen.getByRole("button", { name: /Audit dataset/ }));
     expect(await screen.findByText(/energy semantics still need resolution/i)).toBeTruthy();
   });
+
+  it("labels validation results as not final and lists alerts", async () => {
+    const original = vi.mocked(fetch).getMockImplementation()!;
+    const perHorizon = Object.fromEntries(["10m", "1h", "6h", "24h"].map((h) => [h, { model: "ridge", estimator: "E2" }]));
+    const primary = [{ horizon: "1h", model: "ridge", baseline: "C", candidate: "E2", mean_change_percent: 1.25, buildings_improved: 2, buildings: 7, sign_flip_p: 0.5, holm_p: 1 }];
+    const alerts = [{ start: "2017-10-01T00:00:00+00:00", end: "2017-10-01T00:20:00+00:00", readings: 3, direction: "higher than expected" }];
+    vi.mocked(fetch).mockImplementation(async (input, init) =>
+      String(input) === "/api/study"
+        ? response({ selection: { per_horizon: perHorizon }, validation: { mean_mae_ratio_to_best_naive: { "1h/ridge/C": 0.9 }, primary, comparisons: primary, quantiles: [{ building: "acb", horizon: "10m", features: "C", calibrated: {}, alerts }] }, test: null })
+        : original(input, init),
+    );
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /Study results/ }));
+    expect(await screen.findByText(/these are not final/)).toBeTruthy();
+    expect(screen.getByText("2 of 7")).toBeTruthy();
+    expect(screen.getByText("-10.0%")).toBeTruthy();
+    expect(screen.getByText("higher than expected")).toBeTruthy();
+  });
 });

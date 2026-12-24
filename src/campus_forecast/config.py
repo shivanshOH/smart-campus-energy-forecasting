@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./artifacts/campus_forecast.db"
     data_root: Path = Path("data")
     artifact_root: Path = Path("artifacts")
+    study_evidence_root: Path = Path("docs/evidence/study")
     max_upload_bytes: int = 500 * 1024 * 1024
     default_timezone: str = "Asia/Kolkata"
     default_interval: str = "10min"
