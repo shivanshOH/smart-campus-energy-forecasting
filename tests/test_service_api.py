@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import campus_forecast.services as services_module
-from campus_forecast.api.main import _persist_result, app
+from campus_forecast.api.main import app
 from campus_forecast.data.audit import audit_directory
 from campus_forecast.data.loader import discover_files
 from campus_forecast.evaluation.robustness import CorruptionConfig
@@ -25,7 +25,7 @@ from campus_forecast.services import (
     run_training_experiment,
     run_transfer_experiment,
 )
-from campus_forecast.storage import ExperimentRow, db_session
+from campus_forecast.storage import ExperimentRow, db_session, persist_result
 
 TEST_ENERGY_CONFIG = EnergyMeasurementConfig(
     source_unit=MeasurementUnit.W,
@@ -166,7 +166,7 @@ def test_invalid_preview_rolls_back_experiment() -> None:
         corruption_configuration={},
     )
     with pytest.raises(ValueError, match="Invalid isoformat"):
-        _persist_result(record.to_dict())
+        persist_result(record.to_dict())
     with db_session() as session:
         assert session.get(ExperimentRow, record.experiment_id) is None
 

@@ -236,55 +236,48 @@ def _occupancy_prediction_table(
         # Expanding-window blocks: refit at the first issue in each block,
         # using labels strictly earlier than that issue. Reusing that fitted
         # model within the block remains out of sample for EVERY issue.
-        predictions = []
-        forecaster = None
-        last_fit_issue = None
-        fitted_cutoff = None
-        frozen = False
         fallback = SeasonalNaiveOccupancyForecaster(
             seasonal_steps=seasonal_steps, interval_minutes=interval_minutes
         ).fit(output)
-        for issue, rows in issue_rows.groupby("timestamp", sort=True):
+        issue_rows = issue_rows.sort_values("timestamp", kind="stable")
+        refit_interval = pd.Timedelta(minutes=refit_interval_steps * interval_minutes)
+        blocks: list[tuple[pd.Timestamp, bool]] = []
+        for issue in issue_rows["timestamp"].drop_duplicates():
             validation_or_test = issue > train_end
-            should_refit = (validation_or_test and not frozen) or (
-                not validation_or_test
-                and (
-                    last_fit_issue is None
-                    or issue - last_fit_issue
-                    >= pd.Timedelta(minutes=refit_interval_steps * interval_minutes)
-                )
+            if (
+                not blocks
+                or validation_or_test != blocks[-1][1]
+                or (not validation_or_test and issue - blocks[-1][0] >= refit_interval)
+            ):
+                blocks.append((issue, validation_or_test))
+        starts = [start for start, _ in blocks]
+        block_of_issue = (
+            pd.DatetimeIndex(starts).searchsorted(issue_rows["timestamp"], side="right") - 1
+        )
+        predictions = []
+        for index, (start, validation_or_test) in enumerate(blocks):
+            rows = issue_rows.loc[block_of_issue == index]
+            allowed = output.loc[
+                (output["timestamp"] < start) & (output["timestamp"] <= train_end)
+            ]
+            forecaster = TreeOccupancyForecaster(
+                lookback_steps=lookback_steps, random_state=random_seed
             )
-            if should_refit:
-                allowed = output.loc[
-                    (output["timestamp"] < issue) & (output["timestamp"] <= train_end)
-                ]
-                candidate = TreeOccupancyForecaster(
-                    lookback_steps=lookback_steps, random_state=random_seed
+            try:
+                forecaster.fit(allowed, horizon_steps=horizon_steps)
+            except DataValidationError:
+                result = fallback.predict(rows, horizon_steps=horizon_steps)
+                result["generation_method"] = "causal_seasonal_warmup"
+                result["fit_target_end"] = pd.NaT
+            else:
+                result = forecaster.predict(
+                    output, rows, horizon_steps=horizon_steps, skip_unavailable=True
                 )
-                try:
-                    candidate.fit(allowed, horizon_steps=horizon_steps)
-                    forecaster = candidate
-                    fitted_cutoff = allowed["timestamp"].max()
-                except DataValidationError:
-                    forecaster = None
-                last_fit_issue = issue
-                frozen = validation_or_test
-            for _, row in rows.iterrows():
-                one_issue = pd.DataFrame([row])
-                if forecaster is None:
-                    result = fallback.predict(one_issue, horizon_steps=horizon_steps)
-                    result["generation_method"] = "causal_seasonal_warmup"
-                else:
-                    try:
-                        result = forecaster.predict(output, one_issue, horizon_steps=horizon_steps)
-                    except DataValidationError:
-                        continue
-                    result["generation_method"] = (
-                        "expanding_window_tree"
-                        if not validation_or_test
-                        else "frozen_training_tree"
-                    )
-                result["fit_target_end"] = fitted_cutoff if forecaster is not None else pd.NaT
+                result["generation_method"] = (
+                    "frozen_training_tree" if validation_or_test else "expanding_window_tree"
+                )
+                result["fit_target_end"] = allowed["timestamp"].max()
+            if not result.empty:
                 predictions.append(result)
         if not predictions:
             raise DataUnavailableError("No causal occupancy prediction windows")
@@ -323,6 +316,20 @@ def attach_seasonal_predicted_occupancy(
         how="left",
     )
     return output
+
+
+def _occupancy_identity(
+    feature_configuration: FeatureConfiguration, occupancy_model_name: str, random_seed: int
+) -> dict[str, Any]:
+    """Occupancy settings that change predictions, for experiment identities."""
+    key = occupancy_model_name.lower().replace("-", "_")
+    if feature_configuration != FeatureConfiguration.PREDICTED_OCCUPANCY or key in {
+        "seasonal_naive",
+        "seasonal",
+        "naive",
+    }:
+        return {}
+    return {"learned_occupancy_model": key, "occupancy_seed": random_seed}
 
 
 def _model_for_name(name: str, random_seed: int):
@@ -617,10 +624,16 @@ def _prepare_issue_table(
     energy_config: EnergyMeasurementConfig | None = None,
     occupancy_model_name: str = "seasonal_naive",
     analysis_period: tuple[str, str] | None = None,
+    random_seed: int = 42,
+    sources: dict[str, pd.DataFrame | None] | None = None,
 ) -> tuple[Any, pd.DataFrame, Any, int, int]:
-    """Load, align and window one experiment without fitting a model."""
+    """Load, align and window one experiment without fitting a model.
 
-    sources = load_dataset_directory(root, energy_config=energy_config, building_id=building_id)
+    ``sources`` lets a caller reuse one loaded building across configurations.
+    """
+
+    if sources is None:
+        sources = load_dataset_directory(root, energy_config=energy_config, building_id=building_id)
     occupancy_configurations = {
         FeatureConfiguration.HISTORICAL_OCCUPANCY,
         FeatureConfiguration.PREDICTED_OCCUPANCY,
@@ -722,6 +735,7 @@ def _prepare_issue_table(
             horizon_steps=HORIZONS[horizon_name].steps,
             model_name=occupancy_model_name,
             lookback_steps=max(1, lookback_hours * 6),
+            random_seed=random_seed,
         )
     else:
         occupancy_predictions = None
@@ -777,6 +791,7 @@ def run_training_experiment(
         energy_config=energy_config,
         occupancy_model_name=occupancy_model_name,
         analysis_period=analysis_period,
+        random_seed=random_seed,
     )
     energy_column = str(merged.attrs.get("energy_column", "energy_wh"))
     train_mask, validation_mask, test_mask = _partition_masks(table, boundaries)
@@ -800,6 +815,7 @@ def run_training_experiment(
             "boundaries": str(boundaries),
             "source_fingerprint": merged.attrs.get("source_provenance", {}).get("fingerprint"),
             "protocol": "coverage-oof-normalized-v2",
+            **_occupancy_identity(feature_configuration, occupancy_model_name, random_seed),
         }
     )
     checkpoint_suffix = "pt" if is_sequence_model else "joblib"
@@ -1042,6 +1058,7 @@ def run_probabilistic_experiment(
         energy_config=energy_config,
         occupancy_model_name=occupancy_model_name,
         analysis_period=analysis_period,
+        random_seed=random_seed,
     )
     train_mask, validation_mask, test_mask = _partition_masks(table, boundaries)
     model = QuantileDirectForecaster(random_state=random_seed)
@@ -1131,7 +1148,10 @@ def run_probabilistic_experiment(
                 "lookback": lookback_hours,
                 "measurement": energy_config.to_dict() if energy_config else {},
                 "source_fingerprint": merged.attrs.get("source_provenance", {}).get("fingerprint"),
-                "protocol": "quantile-raw-calibrated-v2",
+                "protocol": "quantile-raw-calibrated-v3",
+                "backend": model.backend,
+                "occupancy_model": occupancy_model_name,
+                **_occupancy_identity(feature_configuration, occupancy_model_name, random_seed),
                 "boundaries": str(boundaries),
             }
         ),
@@ -1154,6 +1174,7 @@ def run_probabilistic_experiment(
         model_name="quantile_direct_conformal",
         model_architecture={
             "family": "quantile_regression",
+            "backend": model.backend,
             "quantiles": [0.1, 0.5, 0.9],
             "calibration": "split_conformal_on_validation_only",
             "calibration_adjustments": calibration_adjustments,
@@ -1298,6 +1319,7 @@ def run_robustness_experiment(
         energy_config=energy_config,
         occupancy_model_name=occupancy_model_name,
         analysis_period=analysis_period,
+        random_seed=random_seed,
     )
     clean_train = merged.loc[merged["timestamp"] <= boundaries.train_end].copy()
     # Select outages within the evaluated period, preserving training/validation.
@@ -1349,6 +1371,7 @@ def run_robustness_experiment(
             model_name=occupancy_model_name,
             lookback_steps=lookback_steps,
             include_training_issues=False,
+            random_seed=random_seed,
         )
     corrupted_table = make_issue_table(
         corrupted_frame,
@@ -1431,7 +1454,9 @@ def run_robustness_experiment(
                 "version": dataset_version,
                 "seed": random_seed,
                 "measurement": energy_config.to_dict() if energy_config else {},
-                "protocol": "robustness-v2",
+                "protocol": "robustness-v3",
+                "occupancy_model": occupancy_model_name,
+                **_occupancy_identity(feature_configuration, occupancy_model_name, random_seed),
                 "boundaries": str(boundaries),
                 "analysis_period": analysis_period,
             }
@@ -1505,6 +1530,7 @@ def run_robustness_experiment(
             "boundaries": str(boundaries),
             "measurement": energy_config.to_dict() if energy_config else {},
             "occupancy_model": occupancy_model_name,
+            **_occupancy_identity(feature_configuration, occupancy_model_name, random_seed),
         }
     )
     checkpoint = (
@@ -1573,6 +1599,7 @@ def run_transfer_experiment(
         energy_config=energy_config,
         occupancy_model_name=occupancy_model_name,
         analysis_period=analysis_period,
+        random_seed=random_seed,
     )
     first = pd.to_datetime(table.target_timestamps.iloc[:, 0], utc=True)
     last = pd.to_datetime(table.target_timestamps.iloc[:, -1], utc=True)

@@ -147,17 +147,13 @@ def make_issue_table(
     if missing:
         raise DataValidationError(f"Issue table is missing columns: {missing}")
 
-    features: list[dict[str, float | str]] = []
-    targets: list[dict[str, float]] = []
-    issues: list[pd.Timestamp] = []
-    target_times: list[dict[str, pd.Timestamp]] = []
-    buildings: list[str] = []
-    expected_delta = pd.Timedelta(minutes=interval_minutes)
+    interval = pd.Timedelta(minutes=interval_minutes)
     historical_columns = feature_columns_for(configuration, energy_column=energy_column)
     future_calendar = (
         [] if configuration == FeatureConfiguration.ENERGY_ONLY else list(CALENDAR_COLUMNS)
     )
-    prediction_lookup = None
+    steps = range(1, horizon_steps + 1)
+    keyed = None
     if predicted_occupancy is not None:
         keyed = predicted_occupancy.copy()
         keyed["building_id"] = keyed["building_id"].astype(str)
@@ -166,90 +162,112 @@ def make_issue_table(
         keys = ["building_id", "issue_timestamp", "timestamp", "horizon_step"]
         if keyed.duplicated(keys).any():
             raise DataValidationError("Occupancy forecast keys must be unique")
-        prediction_lookup = keyed.set_index(keys)["occupancy_pred"].to_dict()
+        # A forecast is usable only for the target its own horizon step names.
+        keyed = keyed.loc[
+            keyed["timestamp"] == keyed["issue_timestamp"] + keyed["horizon_step"] * interval
+        ]
 
+    feature_names = [
+        f"{column}_lag_{lag}" for lag in range(lookback_steps) for column in historical_columns
+    ]
+    uses_future_occupancy = occupancy_mode in {OccupancyMode.PREDICTED, OccupancyMode.ORACLE}
+    for step in steps:
+        feature_names.extend(f"future_{column}_h{step}" for column in future_calendar)
+        if uses_future_occupancy:
+            feature_names.append(f"future_occupancy_h{step}")
+    target_names = [f"energy_h{step}" for step in steps]
+
+    feature_blocks: list[np.ndarray] = []
+    target_blocks: list[np.ndarray] = []
+    issue_blocks: list[pd.Series] = []
+    buildings: list[str] = []
     for building_id, group in prepared.groupby("building_id", sort=False):
         group = group.sort_values("timestamp").reset_index(drop=True)
+        count = len(group) - horizon_steps - lookback_steps + 1
+        if count <= 0:
+            continue
         timestamps = pd.to_datetime(group["timestamp"], utc=True)
-        for end in range(lookback_steps - 1, len(group) - horizon_steps):
-            history_times = timestamps.iloc[end - lookback_steps + 1 : end + 1]
-            future_times = timestamps.iloc[end + 1 : end + horizon_steps + 1]
-            all_times = pd.concat([history_times, future_times])
-            if all_times.diff().dropna().ne(expected_delta).any():
-                continue
-            history = group.iloc[end - lookback_steps + 1 : end + 1]
-            future = group.iloc[end + 1 : end + horizon_steps + 1]
-            if history[historical_columns].isna().any().any() or future[energy_column].isna().any():
-                continue
-            # Calendar fields are known in advance but still need to be
-            # present in the supplied calendar source.
-            if future[future_calendar].isna().any().any():
-                continue
-            if occupancy_mode == OccupancyMode.ORACLE and future["occupancy"].isna().any():
-                continue
-            if (
-                occupancy_mode == OccupancyMode.ORACLE
-                and "occupancy_observed" in future
-                and not future["occupancy_observed"].all()
-            ):
-                continue
-            predicted_values: list[float] = []
-            if occupancy_mode == OccupancyMode.PREDICTED:
-                if predicted_occupancy is not None:
-                    predicted_values = []
-                    for step, target_timestamp in enumerate(future_times, start=1):
-                        value = prediction_lookup.get(
-                            (str(building_id), timestamps.iloc[end], target_timestamp, step), np.nan
-                        )
-                        if pd.isna(value):
-                            predicted_values = []
-                            break
-                        predicted_values.append(float(value))
-                    if len(predicted_values) != horizon_steps:
-                        continue
-                else:
-                    if future[occupancy_prediction_column].isna().any():
-                        continue
-                    predicted_values = [
-                        float(value) for value in future[occupancy_prediction_column]
-                    ]
+        # Every window below is an index-aligned view: row i is issued at
+        # ends[i], reads history up to and including it, and targets after it.
+        ends = np.arange(lookback_steps - 1, lookback_steps - 1 + count)
 
-            row: dict[str, float | str] = {}
-            for lag, (_, historic_row) in enumerate(history.iloc[::-1].iterrows()):
-                for column in historical_columns:
-                    row[f"{column}_lag_{lag}"] = float(historic_row[column])
-            for step, (_, future_row) in enumerate(future.iterrows(), start=1):
-                for column in future_calendar:
-                    row[f"future_{column}_h{step}"] = float(future_row[column])
-                if occupancy_mode == OccupancyMode.PREDICTED:
-                    row[f"future_occupancy_h{step}"] = predicted_values[step - 1]
-                elif occupancy_mode == OccupancyMode.ORACLE:
-                    row[f"future_occupancy_h{step}"] = float(future_row["occupancy"])
-            features.append(row)
-            targets.append(
-                {
-                    f"energy_h{step}": float(value)
-                    for step, value in enumerate(future[energy_column], 1)
-                }
-            )
-            issues.append(pd.Timestamp(timestamps.iloc[end]))
-            target_times.append(
-                {
-                    f"energy_h{step}": pd.Timestamp(value)
-                    for step, value in enumerate(future_times, 1)
-                }
-            )
-            buildings.append(str(building_id))
+        def history_all(flags, ends=ends):
+            """All flags hold in the lookback window ending at each issue."""
+            total = np.concatenate([[0], np.cumsum(flags)])
+            return total[ends + 1] - total[ends + 1 - lookback_steps] == lookback_steps
 
-    target_frame = pd.DataFrame(targets)
-    feature_frame = pd.DataFrame(features)
-    target_time_frame = pd.DataFrame(target_times)
-    if not feature_frame.empty:
-        feature_frame = feature_frame.astype(float)
+        def future_all(flags, ends=ends):
+            total = np.concatenate([[0], np.cumsum(flags)])
+            return total[ends + 1 + horizon_steps] - total[ends + 1] == horizon_steps
+
+        regular = timestamps.diff().eq(interval).to_numpy()
+        total = np.concatenate([[0], np.cumsum(regular)])
+        span = lookback_steps + horizon_steps - 1
+        valid = total[ends + 1 + horizon_steps] - total[ends + 2 - lookback_steps] == span
+        valid &= history_all(group[historical_columns].notna().all(axis=1).to_numpy())
+        valid &= future_all(group[energy_column].notna().to_numpy())
+        if future_calendar:
+            valid &= future_all(group[future_calendar].notna().all(axis=1).to_numpy())
+        predicted = None
+        if occupancy_mode == OccupancyMode.ORACLE:
+            valid &= future_all(group["occupancy"].notna().to_numpy())
+            if "occupancy_observed" in group:
+                valid &= future_all(group["occupancy_observed"].astype(bool).to_numpy())
+        elif occupancy_mode == OccupancyMode.PREDICTED:
+            if keyed is not None:
+                own = keyed.loc[keyed["building_id"] == str(building_id)]
+                predicted = (
+                    own.set_index(["issue_timestamp", "horizon_step"])["occupancy_pred"]
+                    .unstack("horizon_step")
+                    .reindex(index=pd.DatetimeIndex(timestamps.iloc[ends]), columns=list(steps))
+                    .to_numpy(dtype=float)
+                )
+                valid &= ~np.isnan(predicted).any(axis=1)
+            else:
+                valid &= future_all(group[occupancy_prediction_column].notna().to_numpy())
+        if not valid.any():
+            continue
+        selected = ends[valid]
+        history_index = selected[:, None] - np.arange(lookback_steps)[None, :]
+        future_index = selected[:, None] + np.arange(1, horizon_steps + 1)[None, :]
+        history_values = group[historical_columns].to_numpy(dtype=float)
+        parts = [history_values[history_index].reshape(len(selected), -1)]
+        future_parts = []
+        if future_calendar:
+            future_parts.append(group[future_calendar].to_numpy(dtype=float)[future_index])
+        if uses_future_occupancy:
+            if predicted is not None:
+                occupancy_values = predicted[valid]
+            else:
+                source = (
+                    "occupancy"
+                    if occupancy_mode == OccupancyMode.ORACLE
+                    else occupancy_prediction_column
+                )
+                occupancy_values = group[source].to_numpy(dtype=float)[future_index]
+            future_parts.append(occupancy_values[:, :, None])
+        if future_parts:
+            parts.append(np.concatenate(future_parts, axis=2).reshape(len(selected), -1))
+        feature_blocks.append(np.concatenate(parts, axis=1))
+        target_blocks.append(group[energy_column].to_numpy(dtype=float)[future_index])
+        issue_blocks.append(timestamps.iloc[selected])
+        buildings.extend([str(building_id)] * len(selected))
+
+    if not feature_blocks:
+        return SupervisedIssueTable(
+            features=pd.DataFrame(),
+            targets=pd.DataFrame(),
+            issue_timestamps=pd.Series(pd.to_datetime([], utc=True), name="issue_timestamp"),
+            target_timestamps=pd.DataFrame(),
+            building_ids=pd.Series([], name="building_id", dtype="string"),
+        )
+    issues = pd.concat(issue_blocks, ignore_index=True).rename("issue_timestamp")
     return SupervisedIssueTable(
-        features=feature_frame,
-        targets=target_frame,
-        issue_timestamps=pd.Series(pd.to_datetime(issues, utc=True), name="issue_timestamp"),
-        target_timestamps=target_time_frame,
+        features=pd.DataFrame(np.concatenate(feature_blocks), columns=feature_names),
+        targets=pd.DataFrame(np.concatenate(target_blocks), columns=target_names),
+        issue_timestamps=issues,
+        target_timestamps=pd.DataFrame(
+            {name: issues + step * interval for step, name in zip(steps, target_names, strict=True)}
+        ),
         building_ids=pd.Series(buildings, name="building_id", dtype="string"),
     )

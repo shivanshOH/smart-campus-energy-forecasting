@@ -114,43 +114,46 @@ class TreeOccupancyForecaster:
         self._feature_columns: list[str] = []
 
     @staticmethod
-    def _calendar(row: pd.Series) -> list[float]:
-        timestamp = pd.Timestamp(row["timestamp"]).tz_convert("Asia/Kolkata")
-        hour = timestamp.hour + timestamp.minute / 60
-        dow = timestamp.dayofweek
-        return [
-            float(np.sin(2 * np.pi * hour / 24)),
-            float(np.cos(2 * np.pi * hour / 24)),
-            float(np.sin(2 * np.pi * dow / 7)),
-            float(np.cos(2 * np.pi * dow / 7)),
-            float(dow < 5),
-        ]
+    def _calendar(timestamps) -> np.ndarray:
+        local = pd.DatetimeIndex(timestamps).tz_convert("Asia/Kolkata")
+        hour = local.hour.to_numpy() + local.minute.to_numpy() / 60
+        dow = local.dayofweek.to_numpy()
+        return np.column_stack(
+            [
+                np.sin(2 * np.pi * hour / 24),
+                np.cos(2 * np.pi * hour / 24),
+                np.sin(2 * np.pi * dow / 7),
+                np.cos(2 * np.pi * dow / 7),
+                (dow < 5).astype(float),
+            ]
+        )
 
     def _make_table(self, frame: pd.DataFrame, horizon_steps: int) -> tuple[np.ndarray, np.ndarray]:
         required = {"timestamp", "building_id", "occupancy"}
         missing = sorted(required.difference(frame.columns))
         if missing:
             raise DataValidationError(f"Occupancy frame is missing columns: {missing}")
-        rows: list[list[float]] = []
-        targets: list[list[float]] = []
+        rows: list[np.ndarray] = []
+        targets: list[np.ndarray] = []
         expected = pd.Timedelta(minutes=10)
+        span = self.lookback_steps + horizon_steps
         for _, group in frame.sort_values(["building_id", "timestamp"]).groupby(
             "building_id", sort=False
         ):
-            group = group.reset_index(drop=True)
-            timestamps = pd.to_datetime(group["timestamp"], utc=True)
-            occupancy = pd.to_numeric(group["occupancy"], errors="coerce").to_numpy()
-            for end in range(self.lookback_steps - 1, len(group) - horizon_steps):
-                history_times = timestamps.iloc[end - self.lookback_steps + 1 : end + 1]
-                future_times = timestamps.iloc[end + 1 : end + horizon_steps + 1]
-                if pd.concat([history_times, future_times]).diff().dropna().ne(expected).any():
-                    continue
-                history = occupancy[end - self.lookback_steps + 1 : end + 1]
-                future = occupancy[end + 1 : end + horizon_steps + 1]
-                if np.isnan(history).any() or np.isnan(future).any():
-                    continue
-                rows.append([*history[::-1], *self._calendar(group.iloc[end])])
-                targets.append(list(future))
+            if len(group) < span:
+                continue
+            timestamps = pd.DatetimeIndex(pd.to_datetime(group["timestamp"], utc=True))
+            occupancy = pd.to_numeric(group["occupancy"], errors="coerce").to_numpy(dtype=float)
+            windows = np.lib.stride_tricks.sliding_window_view(occupancy, span)
+            regular = np.asarray(timestamps[1:] - timestamps[:-1] == expected)
+            contiguous = np.lib.stride_tricks.sliding_window_view(regular, span - 1).all(axis=1)
+            valid = contiguous & ~np.isnan(windows).any(axis=1)
+            if not valid.any():
+                continue
+            issues = timestamps[self.lookback_steps - 1 : self.lookback_steps - 1 + len(windows)]
+            history = windows[valid, : self.lookback_steps][:, ::-1]
+            rows.append(np.column_stack([history, self._calendar(issues[valid])]))
+            targets.append(windows[valid, self.lookback_steps :])
         if not rows:
             raise DataValidationError("No complete occupancy windows were available")
         self._feature_columns = [
@@ -161,7 +164,7 @@ class TreeOccupancyForecaster:
             "dow_cos",
             "working_day",
         ]
-        return np.asarray(rows, dtype=float), np.asarray(targets, dtype=float)
+        return np.concatenate(rows), np.concatenate(targets)
 
     def fit(self, frame: pd.DataFrame, *, horizon_steps: int = 1) -> TreeOccupancyForecaster:
         x, y = self._make_table(frame, horizon_steps)
@@ -176,35 +179,61 @@ class TreeOccupancyForecaster:
         self,
         frame: pd.DataFrame,
         issue_rows: pd.DataFrame,
-    ) -> np.ndarray:
+        *,
+        skip_unavailable: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return features and the positions of the issue rows they belong to."""
         required = {"timestamp", "building_id"}
         missing = sorted(required.difference(issue_rows.columns))
         if missing:
             raise DataValidationError(f"Occupancy issue rows are missing columns: {missing}")
         expected = pd.Timedelta(minutes=10)
-        rows: list[list[float]] = []
-        history = frame.copy()
-        history["timestamp"] = pd.to_datetime(history["timestamp"], utc=True)
-        for _, issue_row in issue_rows.iterrows():
-            issue = pd.Timestamp(issue_row["timestamp"])
-            building = str(issue_row["building_id"])
-            group = history.loc[
-                (history["building_id"].astype(str) == building) & (history["timestamp"] <= issue)
-            ].sort_values("timestamp")
-            if len(group) < self.lookback_steps:
-                raise DataValidationError(
-                    "Not enough issue-time occupancy history for tree prediction"
-                )
-            group = group.tail(self.lookback_steps).reset_index(drop=True)
-            if group["timestamp"].diff().dropna().ne(expected).any():
-                raise DataValidationError(
-                    "Occupancy issue-time history contains an irregular interval"
-                )
+        lookback = self.lookback_steps
+        issue_times = pd.DatetimeIndex(pd.to_datetime(issue_rows["timestamp"], utc=True))
+        issue_buildings = issue_rows["building_id"].astype(str).to_numpy()
+        output = np.full((len(issue_rows), lookback), np.nan)
+        available = np.zeros(len(issue_rows), dtype=bool)
+        for building, group in frame.groupby(frame["building_id"].astype(str), sort=False):
+            positions = np.flatnonzero(issue_buildings == building)
+            if not len(positions):
+                continue
+            group = group.sort_values("timestamp")
+            timestamps = pd.DatetimeIndex(pd.to_datetime(group["timestamp"], utc=True))
             values = pd.to_numeric(group["occupancy"], errors="coerce").to_numpy(dtype=float)
-            if np.isnan(values).any():
-                raise DataValidationError("Occupancy issue-time history contains missing values")
-            rows.append([*values[::-1], *self._calendar(pd.Series({"timestamp": issue}))])
-        return np.asarray(rows, dtype=float)
+            # Last row at or before each issue; nothing later is ever read.
+            last = timestamps.searchsorted(issue_times[positions], side="right") - 1
+            long_enough = last >= lookback - 1
+            self._reject(~long_enough, "Not enough issue-time occupancy history", skip_unavailable)
+            positions, last = positions[long_enough], last[long_enough]
+            irregular = np.concatenate(
+                [[0], np.cumsum(np.asarray(timestamps[1:] - timestamps[:-1] != expected))]
+            )
+            regular = irregular[last] == irregular[last - lookback + 1]
+            self._reject(
+                ~regular,
+                "Occupancy issue-time history contains an irregular interval",
+                skip_unavailable,
+            )
+            positions, last = positions[regular], last[regular]
+            history = values[last[:, None] - np.arange(lookback)[None, :]]
+            complete = ~np.isnan(history).any(axis=1)
+            self._reject(
+                ~complete,
+                "Occupancy issue-time history contains missing values",
+                skip_unavailable,
+            )
+            output[positions[complete]] = history[complete]
+            available[positions[complete]] = True
+        self._reject(~available, "Not enough issue-time occupancy history", skip_unavailable)
+        kept = np.flatnonzero(available)
+        if not len(kept):
+            return np.empty((0, lookback + 5)), kept
+        return np.column_stack([output[kept], self._calendar(issue_times[kept])]), kept
+
+    @staticmethod
+    def _reject(failed: np.ndarray, message: str, skip: bool) -> None:
+        if failed.any() and not skip:
+            raise DataValidationError(message)
 
     def predict(
         self,
@@ -212,21 +241,27 @@ class TreeOccupancyForecaster:
         issue_rows: pd.DataFrame,
         *,
         horizon_steps: int,
+        skip_unavailable: bool = False,
     ) -> pd.DataFrame:
-        features = self._prediction_features(frame, issue_rows)
-        predictions = self.predict_from_windows(features)
-        result: list[dict[str, object]] = []
-        for row_index, (_, issue_row) in enumerate(issue_rows.iterrows()):
-            issue = pd.Timestamp(issue_row["timestamp"])
-            building = str(issue_row["building_id"])
-            for step in range(1, horizon_steps + 1):
-                result.append(
-                    {
-                        "issue_timestamp": issue,
-                        "timestamp": issue + pd.Timedelta(minutes=10 * step),
-                        "building_id": building,
-                        "horizon_step": step,
-                        "occupancy_pred": float(predictions[row_index, step - 1]),
-                    }
-                )
-        return pd.DataFrame(result)
+        """Forecast each issue; optionally omit issues lacking complete history."""
+        features, kept = self._prediction_features(
+            frame, issue_rows, skip_unavailable=skip_unavailable
+        )
+        issues = pd.DatetimeIndex(pd.to_datetime(issue_rows["timestamp"], utc=True))[kept]
+        buildings = issue_rows["building_id"].astype(str).to_numpy()[kept]
+        predictions = (
+            self.predict_from_windows(features)[:, :horizon_steps]
+            if len(kept)
+            else np.empty((0, horizon_steps))
+        )
+        steps = np.tile(np.arange(1, horizon_steps + 1), len(kept))
+        repeated = issues.repeat(horizon_steps)
+        return pd.DataFrame(
+            {
+                "issue_timestamp": repeated,
+                "timestamp": repeated + pd.to_timedelta(10 * steps, unit="min"),
+                "building_id": np.repeat(buildings, horizon_steps),
+                "horizon_step": steps,
+                "occupancy_pred": predictions.reshape(-1),
+            }
+        )

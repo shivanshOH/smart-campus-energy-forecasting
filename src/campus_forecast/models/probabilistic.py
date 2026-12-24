@@ -26,9 +26,15 @@ class QuantileDirectForecaster:
         self.n_estimators = n_estimators
         self.models: dict[float, list[object]] = {}
         self.horizon_steps: int | None = None
+        try:
+            import lightgbm  # noqa: F401
+
+            self.backend = "lightgbm"
+        except ImportError:
+            self.backend = "sklearn_gradient_boosting"
 
     def _factory(self, quantile: float):
-        try:
+        if self.backend == "lightgbm":
             from lightgbm import LGBMRegressor
 
             return LGBMRegressor(
@@ -40,15 +46,14 @@ class QuantileDirectForecaster:
                 random_state=self.random_state,
                 verbosity=-1,
             )
-        except ImportError:
-            from sklearn.ensemble import GradientBoostingRegressor
+        from sklearn.ensemble import GradientBoostingRegressor
 
-            return GradientBoostingRegressor(
-                loss="quantile",
-                alpha=quantile,
-                n_estimators=min(self.n_estimators, 200),
-                random_state=self.random_state,
-            )
+        return GradientBoostingRegressor(
+            loss="quantile",
+            alpha=quantile,
+            n_estimators=min(self.n_estimators, 200),
+            random_state=self.random_state,
+        )
 
     def fit(self, features: np.ndarray, targets: np.ndarray) -> QuantileDirectForecaster:
         x = np.asarray(features, dtype=float)

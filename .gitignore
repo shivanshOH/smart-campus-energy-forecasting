@@ -34,3 +34,6 @@ artifacts/experiments/
 
 # Per-machine Python environments
 .venv-*/
+
+# Study tables and predictions; summaries are kept in docs/evidence
+artifacts/study/

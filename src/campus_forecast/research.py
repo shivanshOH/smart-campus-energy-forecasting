@@ -38,6 +38,7 @@ from campus_forecast.services import (
     run_robustness_experiment,
     run_training_experiment,
 )
+from campus_forecast.storage import persist_result, sessions_for_artifacts, upsert_dataset
 from campus_forecast.utils import json_dump, stable_hash
 
 APPROVED_ANALYSIS_PERIOD = (
@@ -68,6 +69,23 @@ def occupancy_error_propagation(occupancy: pd.DataFrame, energy: pd.DataFrame) -
         "mean_absolute_energy_error": float(ee.mean()),
         "interpretation": "Descriptive occupancy/energy error association; not causal propagation or an independent-record significance test",
     }
+
+
+def completed_task_is_intact(row: dict, experiments: Path) -> bool:
+    """Trust a completed manifest entry only while its result files still exist."""
+    result = row.get("result") or {}
+    identities = [row["experiment_id"]] if row.get("experiment_id") else []
+    identities += [fold["experiment_id"] for fold in result.get("completed_folds", [])]
+    for identity in identities:
+        path = experiments / f"{identity}.json"
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        predictions = record.get("model_architecture", {}).get("predictions_path")
+        if predictions and not Path(predictions).exists():
+            return False
+    return not result.get("path") or Path(result["path"]).exists()
 
 
 def experimental_condition(record: dict) -> str:
@@ -478,10 +496,19 @@ def run_research_suite(
     if destination.exists():
         previous = json.loads(destination.read_text(encoding="utf-8"))
         if previous.get("suite_id") == run_id:
-            manifest["completed"] = previous.get("completed", [])
+            for row in previous.get("completed", []):
+                if completed_task_is_intact(row, experiments):
+                    manifest["completed"].append(row)
+                else:
+                    manifest["skipped"].append(
+                        {"task": row["task"], "reason": "saved result files missing; rerunning"}
+                    )
     completed_keys = {row["task"] for row in manifest["completed"]}
 
-    from campus_forecast.api.main import _persist_result
+    sessions = sessions_for_artifacts(artifact_root)
+
+    def save(result):
+        persist_result(result, sessions)
 
     base = {
         "root": root,
@@ -495,7 +522,7 @@ def run_research_suite(
 
     def persisted(action, **kwargs):
         result = action(**kwargs)
-        _persist_result(result)
+        save(result)
         return result
 
     for building in buildings:
@@ -598,7 +625,9 @@ def run_research_suite(
                             )
                             for hours in (6, 24)
                         )
-                        if mode != "weather":
+                        # Noise is an occupancy-only corruption; repeating it as a
+                        # "combined" case would only duplicate the same experiment.
+                        if mode == "occupancy":
                             cases.append(
                                 ("noise-5", CorruptionConfig(seed=seed, occupancy_noise_std=5))
                             )
@@ -647,7 +676,7 @@ def run_research_suite(
                         feature_configuration=f,
                         occupancy_model_name="seasonal_naive",
                         adaptation_days=(1, 3, 7, 14, 30),
-                        on_completed=_persist_result,
+                        on_completed=save,
                     ),
                 )
     # A shared artifact directory can contain pilot, interactive and other-suite records.
@@ -820,10 +849,8 @@ def run_research_suite(
 
 def run_real_data_pilot(*, root="data/raw/i_blend", artifact_root="artifacts", seed=17) -> dict:
     """Exercise one audited building, retaining explicit modality blockers."""
-    from campus_forecast.api.main import _persist_result
     from campus_forecast.data.coverage import coverage_sensitivity
     from campus_forecast.evaluation.explainability import ScenarioRequest, scenario_prediction
-    from campus_forecast.storage import db_session, upsert_dataset
 
     artifact_root = Path(artifact_root)
     reports = artifact_root / "reports"
@@ -915,7 +942,8 @@ def run_real_data_pilot(*, root="data/raw/i_blend", artifact_root="artifacts", s
                 if path.exists():
                     previous_records[row["task"]] = json.loads(path.read_text(encoding="utf-8"))
     reference = previous_records.get("A_energy_only/random_forest")
-    session = db_session()
+    sessions = sessions_for_artifacts(artifact_root)
+    session = sessions()
     try:
         upsert_dataset(
             session,
@@ -957,7 +985,7 @@ def run_real_data_pilot(*, root="data/raw/i_blend", artifact_root="artifacts", s
                 prediction_path = candidate.get("model_architecture", {}).get("predictions_path")
                 reusable = prediction_path and Path(prediction_path).exists()
             result = candidate if reusable else action()
-            _persist_result(result)
+            persist_result(result, sessions)
             generate_html_report(result, reports / f"{result['experiment_id']}.html")
             manifest["completed"].append({"task": label, "experiment_id": result["experiment_id"]})
             print(f"Completed {label}: {result['experiment_id']}", flush=True)

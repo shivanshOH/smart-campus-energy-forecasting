@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +36,7 @@ from campus_forecast.evaluation.explainability import (
 from campus_forecast.evaluation.robustness import CorruptionConfig
 from campus_forecast.exceptions import CampusForecastError
 from campus_forecast.reporting import generate_html_report
-from campus_forecast.schema import ExperimentRecord, FeatureConfiguration, ImputationStrategy
+from campus_forecast.schema import FeatureConfiguration, ImputationStrategy
 from campus_forecast.services import (
     run_occupancy_experiment,
     run_probabilistic_experiment,
@@ -52,8 +51,7 @@ from campus_forecast.storage import (
     db_session,
     init_db,
     list_experiment_rows,
-    save_experiment,
-    save_forecast_preview,
+    persist_result,
     upsert_dataset,
 )
 from campus_forecast.utils import json_dump
@@ -122,20 +120,9 @@ def _require_energy_measurement(request: Any) -> None:
         )
 
 
-def _persist_result(result: dict[str, Any]) -> None:
-    field_names = {field.name for field in fields(ExperimentRecord)}
-    record_data = {
-        key: value for key, value in result.items() if key in field_names and key != "created_at"
-    }
-    record = ExperimentRecord(**record_data)
-    with db_session() as session, session.begin():
-        save_experiment(session, record)
-        save_forecast_preview(session, result)
-
-
 def _run_and_persist(task) -> dict[str, Any]:
     result = task()
-    _persist_result(result)
+    persist_result(result)
     return result
 
 
@@ -374,7 +361,7 @@ def predict_energy(request: ForecastRequest, background_tasks: BackgroundTasks) 
         occupancy_model_name=request.occupancy_model_name,
         energy_measurement=request.energy_measurement,
     )
-    return _submit_training(background_tasks, train_request, "Energy prediction")
+    return _submit_training(background_tasks, train_request, "Model training and historical test evaluation (not a live forecast)")
 
 
 @app.post("/api/experiments/run", response_model=JobResponse)
@@ -414,7 +401,7 @@ def run_experiment(request: ExperimentRunRequest, background_tasks: BackgroundTa
                 )
             # The JSON artifact remains the source of full metadata; the
             # relational row provides queryable experiment summaries.
-            _persist_result(result)
+            persist_result(result)
             return result
 
         job = jobs.submit(background_tasks, task)
@@ -613,7 +600,7 @@ def run_transfer(request: TransferRequest, background_tasks: BackgroundTasks) ->
                     random_seed=request.random_seed,
                     energy_config=_energy_config(request),
                     occupancy_model_name=request.occupancy_model_name,
-                    on_completed=_persist_result,
+                    on_completed=persist_result,
                 )
             return _run_and_persist(
                 lambda: run_transfer_experiment(

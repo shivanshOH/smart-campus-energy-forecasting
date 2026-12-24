@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import fields
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import (
@@ -105,6 +108,34 @@ def init_db() -> None:
 
 def db_session() -> Session:
     return SessionLocal()
+
+
+def sessions_for_artifacts(artifact_root: str | Path) -> Callable[[], Session]:
+    """Keep results written outside the configured artifact folder out of its database."""
+    root = Path(artifact_root).resolve()
+    if root == get_settings().artifact_root.resolve():
+        init_db()
+        return SessionLocal
+    root.mkdir(parents=True, exist_ok=True)
+    isolated = create_engine(
+        f"sqlite:///{(root / 'campus_forecast.db').as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(isolated)
+    return sessionmaker(bind=isolated, autoflush=False, expire_on_commit=False)
+
+
+def persist_result(
+    result: dict[str, Any], sessions: Callable[[], Session] | None = None
+) -> None:
+    """Save one experiment and its preview in a single transaction."""
+    field_names = {field.name for field in fields(ExperimentRecord)}
+    record = ExperimentRecord(
+        **{k: v for k, v in result.items() if k in field_names and k != "created_at"}
+    )
+    with (sessions or SessionLocal)() as session, session.begin():
+        save_experiment(session, record)
+        save_forecast_preview(session, result)
 
 
 def upsert_dataset(
