@@ -5,7 +5,18 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, Float, Integer, String, Text, create_engine, select
+from sqlalchemy import (
+    JSON,
+    DateTime,
+    Float,
+    Integer,
+    String,
+    Text,
+    create_engine,
+    inspect,
+    select,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
@@ -66,6 +77,8 @@ class ForecastRow(Base):
     p50: Mapped[float | None] = mapped_column(Float, nullable=True)
     p90: Mapped[float | None] = mapped_column(Float, nullable=True)
     actual: Mapped[float | None] = mapped_column(Float, nullable=True)
+    calibrated_lower: Mapped[float | None] = mapped_column(Float, nullable=True)
+    calibrated_upper: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 def _engine():
@@ -82,6 +95,12 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False
 def init_db() -> None:
     get_settings().ensure_directories()
     Base.metadata.create_all(engine)
+    # Additive migration preserves existing SQLite/PostgreSQL databases.
+    columns = {column["name"] for column in inspect(engine).get_columns("forecast_results")}
+    with engine.begin() as connection:
+        for name in ("calibrated_lower", "calibrated_upper"):
+            if name not in columns:
+                connection.execute(text(f"ALTER TABLE forecast_results ADD COLUMN {name} FLOAT"))
 
 
 def db_session() -> Session:
@@ -135,7 +154,6 @@ def save_experiment(session: Session, record: ExperimentRecord) -> ExperimentRow
         row.status = record.status
         row.metadata_json = metadata
         row.metrics = record.metrics
-    session.commit()
     return row
 
 
@@ -169,8 +187,9 @@ def save_forecast_preview(session: Session, result: dict[str, Any]) -> int:
                     p50=horizon.get("p50"),
                     p90=horizon.get("p90"),
                     actual=horizon.get("actual"),
+                    calibrated_lower=horizon.get("calibrated_lower"),
+                    calibrated_upper=horizon.get("calibrated_upper"),
                 )
             )
             inserted += 1
-    session.commit()
     return inserted

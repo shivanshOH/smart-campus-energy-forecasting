@@ -30,7 +30,7 @@ def build_calendar_features(
     if timestamp_column not in frame:
         raise DataValidationError(f"Missing timestamp column: {timestamp_column}")
     output = frame.copy()
-    timestamps = pd.to_datetime(output[timestamp_column], utc=True)
+    timestamps = pd.to_datetime(output[timestamp_column], utc=True).dt.tz_convert("Asia/Kolkata")
     hour = timestamps.dt.hour + timestamps.dt.minute / 60
     dow = timestamps.dt.dayofweek
     month = timestamps.dt.month
@@ -128,17 +128,25 @@ def make_issue_table(
         raise DataValidationError(
             f"Predicted occupancy configuration requires {occupancy_prediction_column!r}"
         )
+    if (
+        occupancy_mode == OccupancyMode.PREDICTED
+        and predicted_occupancy is None
+        and horizon_steps > 1
+    ):
+        raise LeakageError(
+            "Multi-horizon occupancy features require issue-keyed forecasts; target-only forecasts can have later issue times"
+        )
     required = {
         "timestamp",
         "building_id",
         energy_column,
         *feature_columns_for(configuration, energy_column=energy_column),
     }
-    missing = sorted(required.difference(frame.columns))
+    prepared = build_calendar_features(frame).sort_values(["building_id", "timestamp"])
+    missing = sorted(required.difference(prepared.columns))
     if missing:
         raise DataValidationError(f"Issue table is missing columns: {missing}")
 
-    prepared = build_calendar_features(frame).sort_values(["building_id", "timestamp"])
     features: list[dict[str, float | str]] = []
     targets: list[dict[str, float]] = []
     issues: list[pd.Timestamp] = []
@@ -146,7 +154,19 @@ def make_issue_table(
     buildings: list[str] = []
     expected_delta = pd.Timedelta(minutes=interval_minutes)
     historical_columns = feature_columns_for(configuration, energy_column=energy_column)
-    future_calendar = [column for column in CALENDAR_COLUMNS]
+    future_calendar = (
+        [] if configuration == FeatureConfiguration.ENERGY_ONLY else list(CALENDAR_COLUMNS)
+    )
+    prediction_lookup = None
+    if predicted_occupancy is not None:
+        keyed = predicted_occupancy.copy()
+        keyed["building_id"] = keyed["building_id"].astype(str)
+        keyed["issue_timestamp"] = pd.to_datetime(keyed["issue_timestamp"], utc=True)
+        keyed["timestamp"] = pd.to_datetime(keyed["timestamp"], utc=True)
+        keys = ["building_id", "issue_timestamp", "timestamp", "horizon_step"]
+        if keyed.duplicated(keys).any():
+            raise DataValidationError("Occupancy forecast keys must be unique")
+        prediction_lookup = keyed.set_index(keys)["occupancy_pred"].to_dict()
 
     for building_id, group in prepared.groupby("building_id", sort=False):
         group = group.sort_values("timestamp").reset_index(drop=True)
@@ -167,27 +187,24 @@ def make_issue_table(
                 continue
             if occupancy_mode == OccupancyMode.ORACLE and future["occupancy"].isna().any():
                 continue
+            if (
+                occupancy_mode == OccupancyMode.ORACLE
+                and "occupancy_observed" in future
+                and not future["occupancy_observed"].all()
+            ):
+                continue
             predicted_values: list[float] = []
             if occupancy_mode == OccupancyMode.PREDICTED:
                 if predicted_occupancy is not None:
                     predicted_values = []
                     for step, target_timestamp in enumerate(future_times, start=1):
-                        matches = predicted_occupancy.loc[
-                            (predicted_occupancy["building_id"].astype(str) == str(building_id))
-                            & (
-                                pd.to_datetime(predicted_occupancy["issue_timestamp"], utc=True)
-                                == timestamps.iloc[end]
-                            )
-                            & (
-                                pd.to_datetime(predicted_occupancy["timestamp"], utc=True)
-                                == target_timestamp
-                            )
-                            & (predicted_occupancy["horizon_step"] == step)
-                        ]
-                        if matches.empty:
+                        value = prediction_lookup.get(
+                            (str(building_id), timestamps.iloc[end], target_timestamp, step), np.nan
+                        )
+                        if pd.isna(value):
                             predicted_values = []
                             break
-                        predicted_values.append(float(matches.iloc[0]["occupancy_pred"]))
+                        predicted_values.append(float(value))
                     if len(predicted_values) != horizon_steps:
                         continue
                 else:

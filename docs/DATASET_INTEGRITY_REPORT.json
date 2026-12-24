@@ -1,0 +1,72 @@
+{
+  "manifests": [
+    "data/raw/i_blend/metadata/acquisition-manifest.json",
+    "data/raw/i_blend/metadata/weather-extension-manifest.json"
+  ],
+  "file_count": 67,
+  "verification_counts": {
+    "unlisted": 9,
+    "match": 58
+  },
+  "mismatches": [],
+  "missing_manifest_paths": [],
+  "identical_byte_groups": [
+    [
+      "data/raw/.gitkeep",
+      "data/raw/i_blend/.gitkeep"
+    ],
+    [
+      "data/raw/i_blend/calendar/10797956/extracted/__MACOSX/iiitd_calender_schedule/._.DS_Store",
+      "data/raw/i_blend/energy/10797959/extracted/__MACOSX/energy_dataset/._.DS_Store",
+      "data/raw/i_blend/occupancy/10797971/extracted/__MACOSX/IIITD_occupancy_dataset/._.DS_Store",
+      "data/raw/i_blend/weather/12470675/extracted/__MACOSX/weather_comparison/._.DS_Store"
+    ],
+    [
+      "data/raw/i_blend/calendar/10797956/extracted/__MACOSX/iiitd_calender_schedule/._calender_year_2014_.csv",
+      "data/raw/i_blend/calendar/10797956/extracted/__MACOSX/iiitd_calender_schedule/._calender_year_2015_.csv",
+      "data/raw/i_blend/calendar/10797956/extracted/__MACOSX/iiitd_calender_schedule/._calender_year_2016_.csv",
+      "data/raw/i_blend/calendar/10797956/extracted/__MACOSX/iiitd_calender_schedule/._calender_year_2017_.csv",
+      "data/raw/i_blend/energy/10797959/extracted/__MACOSX/energy_dataset/._Readme.txt"
+    ],
+    [
+      "data/raw/i_blend/calendar/10797956/extracted/iiitd_calender_schedule/.DS_Store",
+      "data/raw/i_blend/energy/10797959/extracted/energy_dataset/.DS_Store",
+      "data/raw/i_blend/occupancy/10797971/extracted/IIITD_occupancy_dataset/.DS_Store",
+      "data/raw/i_blend/weather/12470675/extracted/weather_comparison/.DS_Store"
+    ],
+    [
+      "data/raw/i_blend/occupancy/10797971/extracted/__MACOSX/IIITD_occupancy_dataset/._Readme.txt",
+      "data/raw/i_blend/weather/12470675/extracted/__MACOSX/weather_comparison/._ReadMe.txt"
+    ]
+  ],
+  "zip_checks": [
+    {
+      "path": "data/raw/i_blend/calendar/10797956/iiitd_calender_schedule.zip",
+      "members": 12,
+      "missing": [],
+      "mismatch": [],
+      "archive_crc_failure": null
+    },
+    {
+      "path": "data/raw/i_blend/energy/10797959/energy_dataset.zip",
+      "members": 20,
+      "missing": [],
+      "mismatch": [],
+      "archive_crc_failure": null
+    },
+    {
+      "path": "data/raw/i_blend/occupancy/10797971/IIITD_occupancy_dataset.zip",
+      "members": 11,
+      "missing": [],
+      "mismatch": [],
+      "archive_crc_failure": null
+    },
+    {
+      "path": "data/raw/i_blend/weather/12470675/weather_comparison.zip",
+      "members": 5,
+      "missing": [],
+      "mismatch": [],
+      "archive_crc_failure": null
+    }
+  ]
+}

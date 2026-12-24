@@ -33,7 +33,6 @@ from campus_forecast.evaluation.explainability import (
 )
 from campus_forecast.evaluation.explainability import (
     scenario_prediction,
-    tree_feature_importance,
 )
 from campus_forecast.evaluation.robustness import CorruptionConfig
 from campus_forecast.exceptions import CampusForecastError
@@ -129,7 +128,7 @@ def _persist_result(result: dict[str, Any]) -> None:
         key: value for key, value in result.items() if key in field_names and key != "created_at"
     }
     record = ExperimentRecord(**record_data)
-    with db_session() as session:
+    with db_session() as session, session.begin():
         save_experiment(session, record)
         save_forecast_preview(session, result)
 
@@ -255,7 +254,7 @@ def _training_task(request: TrainRequest, dataset: DatasetRow) -> dict[str, Any]
         return run_probabilistic_experiment(
             root=dataset.root_path,
             dataset_id=dataset.dataset_id,
-            dataset_version="registered",
+            dataset_version=dataset.version,
             building_id=request.building_id,
             horizon_name=request.horizon,
             lookback_hours=request.lookback_hours,
@@ -267,7 +266,7 @@ def _training_task(request: TrainRequest, dataset: DatasetRow) -> dict[str, Any]
     return run_training_experiment(
         root=dataset.root_path,
         dataset_id=dataset.dataset_id,
-        dataset_version="registered",
+        dataset_version=dataset.version,
         building_id=request.building_id,
         model_name=request.model_name,
         horizon_name=request.horizon,
@@ -302,7 +301,7 @@ def _submit_occupancy(background_tasks: BackgroundTasks, request: TrainRequest, 
                 lambda: run_occupancy_experiment(
                     root=dataset.root_path,
                     dataset_id=dataset.dataset_id,
-                    dataset_version="registered",
+                    dataset_version=dataset.version,
                     building_id=request.building_id,
                     horizon_name=request.horizon,
                     random_seed=request.random_seed,
@@ -356,7 +355,11 @@ def train_energy(request: TrainRequest, background_tasks: BackgroundTasks) -> Jo
 @app.post("/api/energy/predict", response_model=JobResponse)
 def predict_energy(request: ForecastRequest, background_tasks: BackgroundTasks) -> JobResponse:
     _require_energy_measurement(request)
-    if request.occupancy_mode.value == "oracle" and not request.diagnostic:
+    uses_oracle = (
+        request.occupancy_mode.value == "oracle"
+        or request.feature_configuration == FeatureConfiguration.ORACLE_OCCUPANCY
+    )
+    if uses_oracle and not request.diagnostic:
         raise HTTPException(status_code=422, detail="Oracle occupancy is diagnostic-only")
     train_request = TrainRequest(
         dataset_id=request.dataset_id,
@@ -491,6 +494,8 @@ def get_forecasts(experiment_id: str) -> list[dict[str, Any]]:
                 "p50": row.p50,
                 "p90": row.p90,
                 "actual": row.actual,
+                "calibrated_lower": row.calibrated_lower,
+                "calibrated_upper": row.calibrated_upper,
             }
             for row in rows
         ]
@@ -512,6 +517,14 @@ def compare_experiments(request: CompareRequest) -> dict[str, Any]:
         ]
         if missing:
             raise HTTPException(status_code=404, detail=f"Experiments not found: {missing}")
+        from campus_forecast.evaluation.comparison import require_compatible
+
+        try:
+            require_compatible(
+                [{**row.metadata_json, "metadata": row.metadata_json} for row in rows]
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {
             "experiments": [
                 {
@@ -540,6 +553,13 @@ def run_robustness(request: RobustnessRequest, background_tasks: BackgroundTasks
             weather_missing_percent=request.weather_missing_percent,
             outage_hours=request.outage_hours,
             occupancy_noise_std=request.occupancy_noise_std,
+            outage_column_groups=("temperature_c", "humidity_pct")
+            if request.corruption_mode == "weather"
+            else (
+                ("occupancy",)
+                if request.corruption_mode == "occupancy"
+                else ("occupancy", "temperature_c", "humidity_pct")
+            ),
         )
         try:
             strategy = ImputationStrategy(request.imputation_strategy)
@@ -551,7 +571,7 @@ def run_robustness(request: RobustnessRequest, background_tasks: BackgroundTasks
                 lambda: run_robustness_experiment(
                     root=dataset.root_path,
                     dataset_id=dataset.dataset_id,
-                    dataset_version="registered",
+                    dataset_version=dataset.version,
                     building_id=request.building_id,
                     model_name=request.model_name,
                     horizon_name=request.horizon,
@@ -578,11 +598,28 @@ def run_transfer(request: TransferRequest, background_tasks: BackgroundTasks) ->
         dataset = _dataset_or_404(session, request.dataset_id)
 
         def task() -> dict[str, Any]:
+            if request.all_folds:
+                from campus_forecast.services import run_leave_one_building_out_suite
+
+                return run_leave_one_building_out_suite(
+                    root=dataset.root_path,
+                    dataset_id=dataset.dataset_id,
+                    dataset_version=dataset.version,
+                    model_name=request.model_name,
+                    horizon_name=request.horizon,
+                    lookback_hours=request.lookback_hours,
+                    feature_configuration=request.feature_configuration,
+                    adaptation_days=tuple(request.adaptation_days),
+                    random_seed=request.random_seed,
+                    energy_config=_energy_config(request),
+                    occupancy_model_name=request.occupancy_model_name,
+                    on_completed=_persist_result,
+                )
             return _run_and_persist(
                 lambda: run_transfer_experiment(
                     root=dataset.root_path,
                     dataset_id=dataset.dataset_id,
-                    dataset_version="registered",
+                    dataset_version=dataset.version,
                     target_building=request.target_building,
                     model_name=request.model_name,
                     horizon_name=request.horizon,
@@ -602,35 +639,38 @@ def run_transfer(request: TransferRequest, background_tasks: BackgroundTasks) ->
 
 
 @app.get("/api/explanations/{experiment_id}")
-def get_explanation(experiment_id: str) -> dict[str, Any]:
+def get_explanation(experiment_id: str, horizon_step: int = 1) -> dict[str, Any]:
+    from campus_forecast.evaluation.explainability import explain_checkpoint
+
     experiment = get_experiment(experiment_id)
     metadata = experiment.get("metadata") or {}
-    checkpoint_value = metadata.get("checkpoint_path")
-    feature_importance: list[dict[str, Any]] = []
-    note = "No fitted model artifact is available for this experiment."
-    if checkpoint_value:
-        checkpoint = Path(str(checkpoint_value)).resolve()
-        try:
-            checkpoint.relative_to(settings.checkpoints_dir.resolve())
-            import joblib
+    value = metadata.get("checkpoint_path")
+    if not value:
+        return {
+            "experiment_id": experiment_id,
+            "feature_importance": [],
+            "shap": [],
+            "note": "No saved fitted checkpoint",
+        }
+    checkpoint = Path(value).resolve()
+    if not checkpoint.is_relative_to(settings.checkpoints_dir.resolve()):
+        raise HTTPException(status_code=400, detail="Unsafe checkpoint path")
+    if checkpoint.suffix == ".pt":
+        return {
+            "experiment_id": experiment_id,
+            "feature_importance": [],
+            "shap": [],
+            "note": "Tree impurity importance and tree SHAP are unsupported for LSTM/GRU checkpoints. Sequence attribution has not been implemented.",
+        }
+    try:
+        import joblib
 
-            payload = joblib.load(checkpoint)
-            model = payload.get("model")
-            estimators = getattr(model, "estimators", None)
-            if estimators:
-                feature_importance = tree_feature_importance(
-                    estimators[0], payload.get("feature_columns", [])
-                ).to_dict(orient="records")
-                note = "Tree feature importance from the first direct horizon estimator."
-        except Exception as exc:
-            note = f"Saved artifact could not be explained: {exc}"
-    return {
-        "experiment_id": experiment_id,
-        "feature_importance": feature_importance,
-        "shap": None,
-        "note": note,
-        "experiment": experiment,
-    }
+        result = explain_checkpoint(joblib.load(checkpoint), horizon_step=horizon_step)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Explanation unavailable: {exc}") from exc
+    result["experiment_id"] = experiment_id
+    json_dump(result, settings.reports_dir / f"{experiment_id}-explanation-h{horizon_step}.json")
+    return result
 
 
 @app.post("/api/scenarios")
@@ -661,16 +701,19 @@ def run_scenario(request: ScenarioRunRequest) -> dict[str, Any]:
     model = payload.get("model")
     if reference is None or model is None:
         raise HTTPException(status_code=422, detail="Checkpoint has no scenario reference features")
-    return scenario_prediction(
-        model,
-        reference,
-        DomainScenarioRequest(
-            occupancy_multiplier=request.occupancy_multiplier,
-            temperature_delta_c=request.temperature_delta_c,
-            humidity_delta_pct=request.humidity_delta_pct,
-            working_day_override=request.working_day_override,
-        ),
-    )
+    try:
+        return scenario_prediction(
+            model,
+            reference,
+            DomainScenarioRequest(
+                occupancy_multiplier=request.occupancy_multiplier,
+                temperature_delta_c=request.temperature_delta_c,
+                humidity_delta_pct=request.humidity_delta_pct,
+                working_day_override=request.working_day_override,
+            ),
+        )
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.post("/api/reports/generate")
@@ -680,6 +723,15 @@ def generate_report(request: ReportRequest) -> dict[str, str]:
     if metadata.get("data_is_demo", False):
         raise HTTPException(
             status_code=422, detail="DEMO DATA cannot be included in a research report"
+        )
+    if (
+        not metadata.get("measurement_metadata", {})
+        .get("source_provenance", {})
+        .get("verified_official_i_blend")
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Research reports require source files verified against the official I-BLEND manifest",
         )
     output = settings.reports_dir / f"{request.experiment_id}.html"
     path = generate_html_report({**metadata, "metrics": experiment.get("metrics", {})}, output)

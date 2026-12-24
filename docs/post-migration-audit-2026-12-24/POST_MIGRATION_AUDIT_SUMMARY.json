@@ -1,0 +1,212 @@
+{
+  "audit_date": "2026-12-24",
+  "scope": "local inspection only",
+  "project_root": "C:\\Users\\ASUS\\Desktop\\major",
+  "transfer": {
+    "assessment": "appears substantially intact",
+    "nested_extraction": false,
+    "original_zip_available_in_checked_locations": false,
+    "complete_against_original": null,
+    "git_head": "4899bb55ba0c527d6f79b1f8c8243507262cb347",
+    "git_status": "blocked by dubious ownership in sandbox"
+  },
+  "dataset": {
+    "doi": "10.6084/m9.figshare.c.3893581",
+    "expected_fingerprint": "4b9a1a29f0c21ef6",
+    "observed_fingerprint": "4b9a1a29f0c21ef6",
+    "matches": true,
+    "method": "independent current-file hashes and reproduction of discovery/identity algorithm",
+    "origin": "verified_i_blend_with_noaa_weather",
+    "raw_files": 67,
+    "manifest_matches": 58,
+    "manifest_mismatches": 0,
+    "zips_passed": 4,
+    "extracted_crc_passed": 48,
+    "main_cache_pairs_verified": 14,
+    "preflight_cache_pairs_verified": 13,
+    "recognised_sources": {
+      "energy": 1,
+      "occupancy": 7,
+      "weather": 6,
+      "calendar": 5
+    },
+    "unknown_sources": 22,
+    "buildings": [
+      "acb",
+      "bh",
+      "db",
+      "gh",
+      "lb",
+      "lcb",
+      "srb"
+    ],
+    "noaa_station": "42181099999"
+  },
+  "machine": {
+    "model": "ASUS TUF Gaming F15 FX507ZV4",
+    "edition": "Home Single Language",
+    "display_version_registry": "26H2",
+    "build": "26300.10253",
+    "architecture": "x64",
+    "cpu": "Intel Core i7-12700H",
+    "logical_processors": 20,
+    "physical_cores_nominal": 14,
+    "physical_cores_independently_verified": false,
+    "os_visible_ram_bytes": 16788766720,
+    "fixed_drives": [
+      {
+        "drive": "C:",
+        "total_bytes": 482352631808,
+        "free_bytes": 118351978496
+      },
+      {
+        "drive": "D:",
+        "total_bytes": 524287995904,
+        "free_bytes": 106541592576
+      },
+      {
+        "drive": "F:",
+        "total_bytes": 475912990720,
+        "free_bytes": 130095509504
+      }
+    ],
+    "gpus": [
+      "Intel Iris Xe",
+      "NVIDIA GeForce RTX 4060 Laptop GPU"
+    ],
+    "discrete_vram_mib": 8188,
+    "nvidia_driver": "617.14",
+    "nvidia_driver_cuda_compatibility": "13.4",
+    "torch_cuda_verified": false,
+    "wsl_distributions": null
+  },
+  "environment": {
+    "copied_venv_usable": false,
+    "base_interpreter_missing": true,
+    "stale_editable_path": "E:\\major\\src",
+    "usable_python_found": false,
+    "python_packages_copied": {
+      "numpy": "2.5.5",
+      "pandas": "2.2.3",
+      "scipy": "1.18.1",
+      "scikit-learn": "1.10.0",
+      "lightgbm": "4.7.0",
+      "torch": "2.15.0+cpu",
+      "shap": "0.54.1",
+      "fastapi": "0.168.4",
+      "sqlalchemy": "2.1.10",
+      "pytest": "8.4.2",
+      "ruff": "0.17.8"
+    },
+    "python_imports_verified": false,
+    "hatchling_metadata_present": false,
+    "node": "26.13.0",
+    "npm": "11.20.0",
+    "git": "2.45.1.windows.1",
+    "frontend_lockfile_version": 3,
+    "frontend_manifest_and_current_platform_tree_version_match": true,
+    "frontend_runtime_verified": false
+  },
+  "sqlite": {
+    "production_integrity": "ok",
+    "copied_fixture_integrity": "ok",
+    "foreign_key_violations": 0,
+    "production_sha256": "420568cc219adf4f70304283ccb6bce206e8cbdb898f8c7bb3686e4781cde6f9",
+    "production_unchanged_during_check": true,
+    "dataset_rows": 1,
+    "experiment_rows": 23,
+    "forecast_preview_rows": 864,
+    "legacy_dataset_root": "C:\\Users\\ASUS\\Desktop\\omnirush\\major\\data\\raw\\i_blend"
+  },
+  "historical_validation": {
+    "confirmed_python_pass_count": 57,
+    "user_reported_python_pass_count": 59,
+    "matching_59_pass_log_found": false,
+    "frontend_tests_passed": 7,
+    "frontend_build_passed": true,
+    "checkpoint_hashes_matching_historical": 5,
+    "checkpoint_runtime_replayed_during_audit": false
+  },
+  "experiments": {
+    "matched_rf": {
+      "survived": true,
+      "common_rows": 303,
+      "metrics_recomputed": true
+    },
+    "transfer": {
+      "survived": true,
+      "common_rows": 157,
+      "metrics_recomputed": true
+    },
+    "lstm": {
+      "survived": true,
+      "finite_unique_predictions": 23040,
+      "historical_wall_seconds": 113.35,
+      "historical_peak_mib": 353.67,
+      "historical_max_replay_error_wh": 0.0002421875
+    },
+    "occupancy_comparison": {
+      "status": "historically blocked by automatic review",
+      "scores_available": false,
+      "recommended_estimator": null
+    },
+    "manual_script": {
+      "present": true,
+      "result_found": false
+    }
+  },
+  "protocol": {
+    "analysis_period_ist": [
+      "2017-07-25T00:00:00+05:30",
+      "2017-10-22T23:50:00+05:30"
+    ],
+    "split_ratios": [
+      0.7,
+      0.15,
+      0.15
+    ],
+    "seeds": [
+      17,
+      42,
+      73
+    ],
+    "horizons_minutes": [
+      10,
+      60,
+      360,
+      1440
+    ],
+    "few_shot_days": [
+      1,
+      3,
+      7,
+      14,
+      30
+    ],
+    "runner_sha256_matches_frozen_inventory": true,
+    "additive_weather_noise_confirmatory": false,
+    "full_study_started": false
+  },
+  "security": {
+    "historical_originating_process": null,
+    "historical_destination": null,
+    "historical_payload": null,
+    "current_identity": "CodexSandboxOffline",
+    "current_automatic_review_warning_observed": false
+  },
+  "readiness": {
+    "source_review_ready": true,
+    "backend_setup_required": true,
+    "full_study_ready": false
+  },
+  "reports": [
+    "POST_MIGRATION_INTEGRITY_REPORT.md",
+    "POST_MIGRATION_DATASET_REPORT.md",
+    "NEW_LAPTOP_ENVIRONMENT_REPORT.md",
+    "POST_MIGRATION_SOFTWARE_STATUS.md",
+    "POST_MIGRATION_EXPERIMENT_INVENTORY.md",
+    "POST_MIGRATION_MASTER_CHECKLIST.md",
+    "POST_MIGRATION_NEXT_STEPS.md",
+    "POST_MIGRATION_AUDIT_SUMMARY.json"
+  ]
+}

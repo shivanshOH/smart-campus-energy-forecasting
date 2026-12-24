@@ -55,6 +55,18 @@ def demo(argv: list[str] | None = None) -> None:
 
 
 def main() -> None:
+    import sys
+
+    if len(sys.argv) > 1 and sys.argv[1] == "download":
+        from campus_forecast.data.download import acquire_i_blend
+
+        download_parser = argparse.ArgumentParser(description="Download the official I-BLEND collection")
+        download_parser.add_argument("--root", default="data/raw/i_blend")
+        download_parser.add_argument("--manifest", default="artifacts/reports/i-blend-download-manifest.json")
+        options = download_parser.parse_args(sys.argv[2:])
+        acquire_i_blend(options.root, options.manifest)
+        print(f"Verified I-BLEND acquisition: {options.manifest}")
+        return
     parser = argparse.ArgumentParser(prog="python -m campus_forecast.cli")
     subparsers = parser.add_subparsers(dest="command", required=True)
     audit_parser = subparsers.add_parser("audit")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +14,38 @@ from campus_forecast.exceptions import DataValidationError
 from campus_forecast.schema import EnergyMeasurementConfig
 
 SUPPORTED_SUFFIXES = {".csv", ".parquet", ".json", ".jsonl"}
+OFFICIAL_POWER_COLUMNS = {
+    "acb": ("Academic",),
+    "bh": ("Boys_main", "Boys_backup"),
+    "db": ("Mess",),
+    "gh": ("Girls_main", "Girls_backup"),
+    "lb": ("Library",),
+    "lcb": ("Lecture",),
+    "srb": ("Facilities",),
+}
+
+
+def read_official_building_power(path: Path, building_id: str | None = None):
+    """Select each building once from the released aggregate power table.
+
+    Hostel totals require both independently metered mains and backup readings.
+    A missing feed leaves the total missing. Transformers are campus supplies.
+    """
+    selected = {
+        k: v for k, v in OFFICIAL_POWER_COLUMNS.items() if building_id is None or k == building_id
+    }
+    columns = {"timestamp", *(c for values in selected.values() for c in values)}
+    raw = pd.read_csv(path, usecols=lambda c: c in columns)
+    for building, feeds in selected.items():
+        frame = pd.DataFrame(
+            {
+                "timestamp": raw["timestamp"],
+                "power": raw[list(feeds)].sum(axis=1, min_count=len(feeds)),
+                "building_id": building,
+            }
+        )
+        frame.attrs["original_power_columns"] = list(feeds)
+        yield building, frame
 
 
 def _normalise_column(name: object) -> str:
@@ -96,6 +129,19 @@ class DatasetPaths:
     calendar: tuple[Path, ...] = ()
 
 
+def supplemental_weather_path(root: Path, source: dict) -> Path:
+    recorded = Path(source["path"])
+    year = str(source.get("year", ""))
+    name = str(source.get("name", ""))
+    if len(year) == 4 and year.isascii() and year.isdecimal() and name.isascii():
+        station, suffix = Path(name).stem, Path(name).suffix
+        if name == Path(name).name and station.isdecimal() and suffix == ".csv":
+            local = root.parent / "noaa_global_hourly" / year / name
+            if local.is_file():
+                return local
+    return recorded
+
+
 def discover_files(root: str | Path) -> dict[str, list[Path]]:
     """Discover files by conservative filename hints for an audit preview."""
 
@@ -108,15 +154,40 @@ def discover_files(root: str | Path) -> dict[str, list[Path]]:
         candidates = sorted(
             path
             for path in root_path.rglob("*")
-            if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES
+            if path.is_file()
+            and path.suffix.lower() in SUPPORTED_SUFFIXES
+            and "__MACOSX" not in path.parts
+            and not path.name.startswith("._")
         )
 
     result = {"energy": [], "occupancy": [], "weather": [], "calendar": [], "unknown": []}
+    official_power_dirs = {p.parent for p in candidates if p.name == "all_buildings_power.csv"}
     for path in candidates:
+        if root_path.is_dir() and path.is_relative_to(root_path / "metadata"):
+            result["unknown"].append(path)
+            continue
+        if path.parent in official_power_dirs and path.name != "all_buildings_power.csv":
+            # The aggregate table repeats the same meters. Keep raw sources for
+            # inspection while avoiding duplicate buildings and transformer targets.
+            result["unknown"].append(path)
+            continue
         # I-BLEND is commonly organized as energy/Academic.csv and
         # occupancy/Academic.csv, so directory names are part of the hint.
         name = path.stem.lower()
-        parent_hint = path.parent.name.lower()
+        ancestors = (
+            [part.lower() for part in path.relative_to(root_path).parts[:-1]]
+            if root_path.is_dir()
+            else []
+        )
+        # Archives retain their original hierarchy beneath modality/file-id/.
+        parent_hint = next(
+            (
+                part
+                for part in reversed(ancestors)
+                if part in {"occupancy", "weather", "calendar", "energy"}
+            ),
+            path.parent.name.lower(),
+        )
         is_occupancy_dir = parent_hint in {
             "occupancy",
             "wifi",
@@ -158,6 +229,15 @@ def discover_files(root: str | Path) -> dict[str, list[Path]]:
         else:
             kind = "unknown"
         result[kind].append(path)
+    extension = root_path / "metadata" / "weather-extension-manifest.json"
+    if extension.is_file():
+        manifest = json.loads(extension.read_text(encoding="utf-8"))
+        if manifest.get("status") != "complete":
+            raise DataValidationError("Supplemental weather acquisition is incomplete")
+        for source in manifest["files"]:
+            if source.get("status") != "verified":
+                raise DataValidationError("Supplemental weather has an unverified source")
+            result["weather"].append(supplemental_weather_path(root_path, source))
     return result
 
 
@@ -179,7 +259,31 @@ def read_table(path: str | Path, max_bytes: int | None = None) -> pd.DataFrame:
     _check_file(source, max_bytes=max_bytes)
     suffix = source.suffix.lower()
     if suffix == ".csv":
-        return pd.read_csv(source)
+        if source.name == "42181099999.csv":
+            from campus_forecast.data.weather import read_noaa_weather
+
+            return read_noaa_weather(source)
+        frame = pd.read_csv(source)
+        if source.name == "IIITD_and_airport_weather.csv" or {
+            "IIITD_temperature",
+            "IIITD_Humidity",
+            "Airport_temperature",
+        }.issubset(frame.columns):
+            # The released comparison file uses an unnamed local-time index.
+            # Retain both stations, explicitly select campus observations.
+            frame = frame.rename(
+                columns={
+                    frame.columns[0]: "timestamp",
+                    "IIITD_temperature": "temperature_c",
+                    "IIITD_Humidity": "humidity_pct",
+                }
+            )
+            frame["timestamp"] = pd.to_datetime(frame["timestamp"]).dt.tz_localize("Asia/Kolkata")
+            frame.attrs["weather_station"] = "IIITD campus"
+        if source.name.startswith("calender_year_") and "Date" in frame:
+            frame["Date"] = pd.to_datetime(frame["Date"]).dt.tz_localize("Asia/Kolkata")
+            frame["activity"] = frame["activity"].map({"H": 1.0, "L": 0.0})
+        return frame
     if suffix == ".parquet":
         return pd.read_parquet(source)
     if suffix == ".jsonl":
@@ -376,11 +480,11 @@ def _resample_by_building(
         if not available:
             continue
         if aggregation == "max":
-            values = indexed[available].resample(interval).max()
+            values = indexed[available].resample(interval, closed="right", label="right").max()
         elif aggregation == "sum":
             values = indexed[available].resample(interval).sum(min_count=1)
         else:
-            values = indexed[available].resample(interval).mean()
+            values = indexed[available].resample(interval, closed="right", label="right").mean()
         values["building_id"] = str(building_id)
         rows.append(values.reset_index())
     return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
@@ -412,7 +516,7 @@ def merge_modalities(
             "energy_target_unit", "Wh" if energy_column == "energy_wh" else "kWh"
         )
     else:
-        if {
+        if "energy_completeness" in energy or {
             energy_config.target_column,
             "source_value",
             "source_measurement_unit",
@@ -423,12 +527,26 @@ def merge_modalities(
             converted_energy, summary = convert_energy_measurements(energy, energy_config)
             converted_energy.attrs["energy_conversion_summary"] = summary.to_dict()
             energy_column = energy_config.target_column
-    energy_grid = _resample_by_building(
-        converted_energy,
-        value_columns=[energy_column],
-        interval=interval,
-        aggregation="sum",
-    )
+    if {"expected_duration_seconds", "energy_completeness", energy_column}.issubset(
+        converted_energy.columns
+    ):
+        energy_grid = converted_energy.copy()
+    elif energy_config is not None and energy_config.expected_interval_minutes is not None:
+        from campus_forecast.data.coverage import energy_coverage_grid
+
+        energy_grid = energy_coverage_grid(converted_energy, energy_config, interval=interval)
+    else:
+        energy_grid = _resample_by_building(
+            converted_energy,
+            value_columns=[energy_column],
+            interval=interval,
+            aggregation="sum",
+        )
+        # Already aggregated energy fixtures retain their supplied timestamps.
+        if energy_config is not None:
+            raise DataValidationError(
+                "Research source conversion requires expected_interval_minutes for completeness accounting"
+            )
     if energy_grid.empty:
         raise DataValidationError("No energy observations could be aligned")
     occupancy_grid = (
@@ -470,9 +588,11 @@ def merge_modalities(
 
         if calendar is not None and not calendar.empty:
             calendar_copy = calendar.copy()
-            calendar_copy["date"] = calendar_copy["timestamp"].dt.date
+            calendar_copy["date"] = calendar_copy["timestamp"].dt.tz_convert("Asia/Kolkata").dt.date
             calendar_copy = calendar_copy.drop_duplicates("date").set_index("date")
-            dates = pd.Series(base.index.date, index=base.index, name="date")
+            dates = pd.Series(
+                base.index.tz_convert("Asia/Kolkata").date, index=base.index, name="date"
+            )
             for column in ("working_day", "high_activity"):
                 if column in calendar_copy:
                     base[column] = dates.map(calendar_copy[column])
@@ -498,4 +618,6 @@ def merge_modalities(
         if energy_config is not None
         else energy.attrs.get("energy_measurement_config", {})
     )
+    result.attrs["processed_interval_minutes"] = pd.Timedelta(interval).total_seconds() / 60
+    result.attrs["energy_timestamp_semantics"] = "interval_end"
     return result

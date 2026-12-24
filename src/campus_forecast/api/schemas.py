@@ -25,6 +25,7 @@ class EnergyMeasurementRequest(BaseModel):
     irregular_interval_policy: IrregularIntervalPolicy = IrregularIntervalPolicy.USE_ACTUAL_INTERVAL
     gap_factor: float = Field(default=1.5, gt=0, le=100)
     last_interval_policy: str = Field(default="drop", pattern=r"^(drop|expected_duration)$")
+    minimum_coverage: float = Field(default=1.0, gt=0, le=1)
 
     @model_validator(mode="after")
     def validate_units(self) -> EnergyMeasurementRequest:
@@ -37,6 +38,7 @@ class EnergyMeasurementRequest(BaseModel):
             irregular_interval_policy=self.irregular_interval_policy,
             gap_factor=self.gap_factor,
             last_interval_policy=self.last_interval_policy,
+            minimum_coverage=self.minimum_coverage,
         )
         return self
 
@@ -50,6 +52,7 @@ class EnergyMeasurementRequest(BaseModel):
             irregular_interval_policy=self.irregular_interval_policy,
             gap_factor=self.gap_factor,
             last_interval_policy=self.last_interval_policy,
+            minimum_coverage=self.minimum_coverage,
         )
 
 
@@ -122,6 +125,7 @@ class CompareRequest(BaseModel):
 
 
 class RobustnessRequest(TrainRequest):
+    corruption_mode: str = Field(default="combined", pattern=r"^(weather|occupancy|combined)$")
     occupancy_missing_percent: float = Field(default=0, ge=0, le=30)
     weather_missing_percent: float = Field(default=0, ge=0, le=30)
     outage_hours: int = Field(default=0, ge=0, le=24)
@@ -132,6 +136,14 @@ class RobustnessRequest(TrainRequest):
 class TransferRequest(TrainRequest):
     target_building: str = Field(min_length=1, max_length=128)
     adaptation_days: list[int] = Field(default=[1, 3, 7, 14, 30], min_length=1, max_length=5)
+    all_folds: bool = False
+
+    @field_validator("adaptation_days")
+    @classmethod
+    def valid_adaptation_days(cls, values):
+        if any(value not in {1, 3, 7, 14, 30} for value in values) or len(set(values)) != len(values):
+            raise ValueError("Adaptation budgets must be unique values from 1, 3, 7, 14, 30 days")
+        return values
 
 
 class ReportRequest(BaseModel):

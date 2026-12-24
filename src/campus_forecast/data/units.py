@@ -114,6 +114,8 @@ def convert_energy_measurements(
     output["source_measurement_semantics"] = config.semantics.value
     output["source_measurement_column"] = source_column
     output = output.sort_values([building_column, timestamp_column]).reset_index(drop=True)
+    if output.duplicated([building_column, timestamp_column]).any():
+        raise DataValidationError("Duplicate energy timestamps require an explicit source resolution policy")
     output["_conversion_status"] = "converted"
     output["_interval_minutes"] = np.nan
     output["_energy_wh_internal"] = np.nan
@@ -149,38 +151,26 @@ def convert_energy_measurements(
                 intervals.iloc[-1] = config.expected_interval_minutes
             else:
                 last_dropped = True
-            for position, index in enumerate(indices):
-                interval = intervals.iloc[position]
-                output.loc[index, "_interval_minutes"] = interval
-                if pd.isna(interval):
-                    output.loc[index, "_conversion_status"] = "last_interval_dropped"
-                    continue
-                if config.expected_interval_minutes is not None:
-                    is_gap = interval > config.expected_interval_minutes * config.gap_factor
-                    if (
-                        is_gap
-                        and config.irregular_interval_policy == IrregularIntervalPolicy.REJECT_GAPS
-                    ):
-                        output.loc[index, "_conversion_status"] = "irregular_interval_rejected"
-                        rejected += 1
-                        continue
-                    if (
-                        is_gap
-                        and config.irregular_interval_policy
-                        == IrregularIntervalPolicy.CLIP_TO_EXPECTED
-                    ):
-                        interval = config.expected_interval_minutes
-                        output.loc[index, "_conversion_status"] = "irregular_interval_clipped"
-                if interval <= 0:
-                    output.loc[index, "_conversion_status"] = "non_positive_interval_rejected"
-                    rejected += 1
-                    continue
-                value = output.loc[index, "source_value"]
-                if pd.isna(value):
-                    output.loc[index, "_conversion_status"] = "missing_source_value"
-                    continue
-                output.loc[index, "_energy_wh_internal"] = value * factor * interval / 60.0
-                used += 1
+            durations = intervals.to_numpy(dtype=float)
+            values = group["source_value"].to_numpy(dtype=float)
+            valid = np.isfinite(durations) & (durations > 0) & np.isfinite(values) & (values >= 0)
+            statuses = np.full(len(indices), "converted", dtype=object)
+            statuses[~np.isfinite(durations)] = "last_interval_dropped"
+            statuses[np.isfinite(durations) & (durations <= 0)] = "non_positive_interval_rejected"
+            statuses[~np.isfinite(values) | (values < 0)] = "invalid_source_value"
+            if config.expected_interval_minutes is not None:
+                gaps = durations > config.expected_interval_minutes * config.gap_factor
+                if config.irregular_interval_policy == IrregularIntervalPolicy.REJECT_GAPS:
+                    valid &= ~gaps
+                    statuses[gaps] = "irregular_interval_rejected"
+                    rejected += int(gaps.sum())
+                elif config.irregular_interval_policy == IrregularIntervalPolicy.CLIP_TO_EXPECTED:
+                    durations[gaps] = config.expected_interval_minutes
+                    statuses[gaps] = "irregular_interval_clipped"
+            output.loc[indices, "_interval_minutes"] = durations
+            output.loc[indices, "_conversion_status"] = statuses
+            output.loc[indices, "_energy_wh_internal"] = np.where(valid, values * factor * durations / 60, np.nan)
+            used += int(valid.sum())
 
     target_factor = 1.0 if config.target_unit == MeasurementUnit.WH else 1 / 1000.0
     output[config.target_column] = output["_energy_wh_internal"] * target_factor

@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from campus_forecast.exceptions import DataUnavailableError
 
@@ -14,10 +15,29 @@ def generate_html_report(record: dict[str, Any], output_path: str | Path) -> Pat
         raise DataUnavailableError(
             "Synthetic DEMO DATA cannot be included in a research-performance report"
         )
+    if (
+        not record.get("measurement_metadata", {})
+        .get("source_provenance", {})
+        .get("verified_official_i_blend")
+    ):
+        raise DataUnavailableError(
+            "Research reporting requires source files verified against the official I-BLEND acquisition manifest; unverified local/fixture data is excluded"
+        )
     destination = Path(output_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     title = html.escape(str(record.get("model_name", "Campus energy experiment")))
     metrics = record.get("metrics", {})
+    provenance = record.get("measurement_metadata", {}).get("source_provenance", {})
+    source_label = (
+        "I-BLEND with user-authorized NOAA airport weather"
+        if provenance.get("supplemental_weather")
+        else "Original I-BLEND release"
+    )
+    source_note = (
+        "NOAA relative humidity is derived from observed temperature and dewpoint. Airport weather and assumed observation-time availability are documented extensions."
+        if provenance.get("supplemental_weather")
+        else "Source identity is verified against the official acquisition manifest."
+    )
     metric_rows = "".join(
         f"<tr><td>{html.escape(str(key))}</td><td>{html.escape(str(value))}</td></tr>"
         for key, value in sorted(metrics.items())
@@ -28,6 +48,7 @@ def generate_html_report(record: dict[str, Any], output_path: str | Path) -> Pat
 table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #d6dbe5;padding:.5rem;text-align:left}}
 .note{{background:#f2f6fb;padding:1rem;border-left:4px solid #2b6cb0}}</style></head>
 <body><h1>{title}</h1>
+<p>{html.escape(source_label)}. {html.escape(source_note)}</p>
 <p class="note">This report contains persisted experiment metadata and measured model outputs. Prediction intervals are empirical calibrated intervals, not guarantees. What-if scenarios are model-based and non-causal.</p>
 <h2>Experiment configuration</h2><pre>{html.escape(str(record))}</pre>
 <h2>Metrics</h2><table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody>{metric_rows}</tbody></table>
@@ -35,5 +56,10 @@ table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #d6dbe5;padd
 <li>Future observed occupancy and weather are excluded from operational configurations.</li>
 <li>Exact DECODE reproduction is not claimed where the paper leaves implementation details unspecified.</li></ul>
 </body></html>"""
-    destination.write_text(body, encoding="utf-8")
+    temporary = destination.with_name(f".{destination.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(body, encoding="utf-8")
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
     return destination

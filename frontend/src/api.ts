@@ -7,16 +7,18 @@ export type MeasurementConfig = {
   irregular_interval_policy: "use_actual_interval" | "reject_gaps" | "clip_to_expected";
   gap_factor: number;
   last_interval_policy: "drop" | "expected_duration";
+  minimum_coverage?: number;
 };
 
 export const defaultMeasurement: MeasurementConfig = {
   source_unit: "W",
   semantics: "instantaneous_power",
   target_unit: "Wh",
-  expected_interval_minutes: 10,
-  irregular_interval_policy: "use_actual_interval",
+  expected_interval_minutes: 1,
+  irregular_interval_policy: "reject_gaps",
   gap_factor: 1.5,
   last_interval_policy: "drop",
+  minimum_coverage: 1.0,
 };
 
 export type Dataset = {
@@ -54,6 +56,8 @@ export type ForecastPoint = {
   p50?: number | null;
   p90?: number | null;
   actual?: number | null;
+  calibrated_lower?: number | null;
+  calibrated_upper?: number | null;
 };
 
 export type Job = {
@@ -100,7 +104,7 @@ export const api = {
   experiments: () => request<Experiment[]>("/api/experiments"),
   experiment: (id: string) => request<Experiment>(`/api/experiments/${id}`),
   forecasts: (id: string) => request<ForecastPoint[]>(`/api/experiments/${id}/forecasts`),
-  explanation: (id: string) => request<any>(`/api/explanations/${id}`),
+  explanation: (id: string, horizon = 1) => request<any>(`/api/explanations/${id}?horizon_step=${horizon}`),
   job: (jobId: string) => request<Job>(`/api/jobs/${jobId}`),
   audit: (rootPath: string, measurement: MeasurementConfig) =>
     post<Record<string, any>>(`/api/datasets/audit`, {
@@ -122,6 +126,11 @@ export const api = {
     dataset_id: "i_blend",
     ...body,
   }),
+  probabilistic: (body: Record<string, any>) => post<{ job_id: string; status: string; message: string }>("/api/experiments/probabilistic", {
+    dataset_id: "i_blend",
+    ...body,
+  }),
+  compare: (experimentIds: string[]) => post<{ experiments: Experiment[] }>("/api/experiments/compare", { experiment_ids: experimentIds }),
   occupancyTrain: (body: {
     building_id: string;
     horizon: string;
@@ -152,5 +161,6 @@ export const api = {
     occupancy_multiplier: number;
     temperature_delta_c: number;
     humidity_delta_pct: number;
+    working_day_override?: number;
   }) => post<ScenarioResult>("/api/scenarios", body),
 };

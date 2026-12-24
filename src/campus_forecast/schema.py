@@ -72,6 +72,7 @@ class EnergyMeasurementConfig:
     irregular_interval_policy: IrregularIntervalPolicy = IrregularIntervalPolicy.USE_ACTUAL_INTERVAL
     gap_factor: float = 1.5
     last_interval_policy: str = "drop"
+    minimum_coverage: float = 1.0
 
     def __post_init__(self) -> None:
         if self.source_unit in {MeasurementUnit.W, MeasurementUnit.KW} and self.semantics not in {
@@ -93,6 +94,8 @@ class EnergyMeasurementConfig:
             raise ValueError("gap_factor must be positive")
         if self.last_interval_policy not in {"drop", "expected_duration"}:
             raise ValueError("last_interval_policy must be 'drop' or 'expected_duration'")
+        if not 0 < self.minimum_coverage <= 1:
+            raise ValueError("minimum_coverage must be in (0, 1]")
 
     @property
     def target_column(self) -> str:
@@ -108,6 +111,7 @@ class EnergyMeasurementConfig:
             "irregular_interval_policy": self.irregular_interval_policy.value,
             "gap_factor": self.gap_factor,
             "last_interval_policy": self.last_interval_policy,
+            "minimum_coverage": self.minimum_coverage,
         }
 
 

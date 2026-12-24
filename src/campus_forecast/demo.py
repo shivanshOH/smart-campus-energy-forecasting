@@ -13,7 +13,7 @@ from campus_forecast.models.baselines import LinearRegressionForecaster
 from campus_forecast.pipeline.features import build_calendar_features, make_issue_table
 from campus_forecast.pipeline.splits import chronological_split
 from campus_forecast.schema import FeatureConfiguration
-from campus_forecast.services import attach_seasonal_predicted_occupancy
+from campus_forecast.services import _occupancy_prediction_table
 
 
 def make_demo_frame(*, days: int = 30, seed: int = 42) -> pd.DataFrame:
@@ -49,13 +49,14 @@ def make_demo_frame(*, days: int = 30, seed: int = 42) -> pd.DataFrame:
 
 def run_demo(*, seed: int = 42) -> dict[str, Any]:
     frame = make_demo_frame(seed=seed)
-    frame = attach_seasonal_predicted_occupancy(frame)
+    occupancy_predictions = _occupancy_prediction_table(frame, train_end=frame.timestamp.max(), horizon_steps=6)
     frame = build_calendar_features(frame)
     table = make_issue_table(
         frame,
         configuration=FeatureConfiguration.PREDICTED_OCCUPANCY,
         lookback_steps=24,
         horizon_steps=6,
+        predicted_occupancy=occupancy_predictions,
     )
     _, _, _, boundaries = chronological_split(frame[["timestamp", "energy_wh"]].drop_duplicates())
     target_end = pd.to_datetime(table.target_timestamps.iloc[:, -1], utc=True)

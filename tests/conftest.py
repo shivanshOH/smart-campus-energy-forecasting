@@ -1,8 +1,23 @@
 from __future__ import annotations
 
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import numpy as np
 import pandas as pd
 import pytest
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    # API modules initialize storage during collection, before fixtures run.
+    output = TemporaryDirectory(prefix="campus-pytest-", ignore_cleanup_errors=True)
+    env = pytest.MonkeyPatch()
+    root = Path(output.name)
+    env.setenv("CAMPUS_DATABASE_URL", "sqlite:///" + (root / "test.db").as_posix())
+    env.setenv("CAMPUS_ARTIFACT_ROOT", str(root / "artifacts"))
+    env.setenv("CAMPUS_DATA_ROOT", str(root / "data"))
+    config.add_cleanup(output.cleanup)
+    config.add_cleanup(env.undo)
 
 
 @pytest.fixture

@@ -2,15 +2,17 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
 import campus_forecast.services as services_module
-from campus_forecast.api.main import app
+from campus_forecast.api.main import _persist_result, app
 from campus_forecast.data.audit import audit_directory
 from campus_forecast.data.loader import discover_files
 from campus_forecast.evaluation.robustness import CorruptionConfig
 from campus_forecast.schema import (
     EnergyMeasurementConfig,
+    ExperimentRecord,
     FeatureConfiguration,
     ImputationStrategy,
     MeasurementSemantics,
@@ -23,6 +25,7 @@ from campus_forecast.services import (
     run_training_experiment,
     run_transfer_experiment,
 )
+from campus_forecast.storage import ExperimentRow, db_session
 
 TEST_ENERGY_CONFIG = EnergyMeasurementConfig(
     source_unit=MeasurementUnit.W,
@@ -122,6 +125,50 @@ def test_api_health_and_path_validation() -> None:
         )
         assert missing_measurement.status_code == 422
         assert "EnergyMeasurementConfig" in missing_measurement.json()["detail"]
+
+
+def test_energy_prediction_requires_diagnostic_flag_for_oracle_features() -> None:
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/energy/predict",
+            json={
+                "dataset_id": "not_registered",
+                "building_id": "academic",
+                "feature_configuration": FeatureConfiguration.ORACLE_OCCUPANCY.value,
+                "occupancy_mode": "predicted",
+                "energy_measurement": {
+                    "source_unit": MeasurementUnit.W.value,
+                    "semantics": MeasurementSemantics.INSTANTANEOUS_POWER.value,
+                    "expected_interval_minutes": 10,
+                },
+            },
+        )
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Oracle occupancy is diagnostic-only"
+
+
+def test_invalid_preview_rolls_back_experiment() -> None:
+    record = ExperimentRecord(
+        experiment_id="invalid-preview-rollback-test",
+        dataset_id="fixture",
+        dataset_version="fixture",
+        building_id="academic",
+        train_period={},
+        validation_period={},
+        test_period={},
+        model_name="random_forest",
+        model_architecture={"forecast_preview": [{"issue_timestamp": "invalid"}]},
+        hyperparameters={},
+        feature_configuration=FeatureConfiguration.ENERGY_ONLY.value,
+        input_window_steps=144,
+        forecast_horizon_steps=1,
+        random_seed=17,
+        corruption_configuration={},
+    )
+    with pytest.raises(ValueError, match="Invalid isoformat"):
+        _persist_result(record.to_dict())
+    with db_session() as session:
+        assert session.get(ExperimentRow, record.experiment_id) is None
 
 
 def test_probabilistic_service_calibrates_on_validation_only(tmp_path) -> None:
@@ -241,6 +288,41 @@ def test_robustness_service_records_clean_and_corrupted_metrics(tmp_path) -> Non
     assert "clean_horizon_1_mae" in result["metrics"]
     assert "corrupted_horizon_1_mae" in result["metrics"]
     assert "horizon_1_mae_degradation_percent" in result["metrics"]
+    assert pd.Timestamp(result["test_period"]["start"]) == pd.Timestamp(
+        result["validation_period"]["end"]
+    ) + pd.Timedelta(minutes=10)
+    exposure = result["corruption_configuration"]["realized_exposure"]
+    assert exposure["test_robustness_exposure"]
+    assert exposure["affected_test_issues"] > 0
+    assert exposure["matched_test_issues"] == result["corruption_configuration"]["clean_test_rows"]
+    assert (
+        pd.read_csv(result["model_architecture"]["clean_predictions_path"]).shape[0]
+        == exposure["matched_test_targets"]
+    )
+
+
+def test_outage_is_exposed_in_test_features(tmp_path):
+    _write_dataset(tmp_path)
+    result = run_robustness_experiment(
+        root=tmp_path,
+        dataset_id="fixture",
+        dataset_version="fixture-v1",
+        building_id="academic",
+        model_name="linear_regression",
+        horizon_name="10m",
+        lookback_hours=1,
+        feature_configuration=FeatureConfiguration.ENERGY_WEATHER_CALENDAR,
+        corruption=CorruptionConfig(
+            seed=17, outage_hours=6, outage_column_groups=("temperature_c", "humidity_pct")
+        ),
+        imputation_strategy=ImputationStrategy.CAUSAL,
+        random_seed=17,
+        energy_config=TEST_ENERGY_CONFIG,
+        experiment_root=tmp_path / "experiments",
+    )
+    exposure = result["corruption_configuration"]["realized_exposure"]
+    assert exposure["changed_test_sensor_cells"]["temperature_c"] == 36
+    assert exposure["affected_test_issues"] > 0
 
 
 def test_transfer_service_runs_zero_shot_and_few_shot_plan(tmp_path) -> None:
@@ -261,3 +343,38 @@ def test_transfer_service_runs_zero_shot_and_few_shot_plan(tmp_path) -> None:
     )
     assert result["model_name"] == "transfer_linear_regression"
     assert any(row["setting"] == "zero_shot" for row in result["transfer_rows"])
+    one_day = next(
+        row for row in result["transfer_rows"] if row["setting"] == "few_shot" and row["days"] == 1
+    )
+    assert one_day["adaptation_windows"] == 145
+    assert pd.Timestamp(one_day["historical_context_start"]) < pd.Timestamp(
+        one_day["adaptation_start"]
+    )
+    assert pd.Timestamp(one_day["adaptation_label_start"]) >= pd.Timestamp(
+        one_day["adaptation_start"]
+    )
+    assert pd.Timestamp(one_day["adaptation_end"]) < pd.Timestamp(one_day["evaluation_start"])
+
+
+def test_explicit_period_preserves_split_boundaries_across_feature_sets(tmp_path):
+    _write_dataset(tmp_path)
+    weather = pd.read_csv(tmp_path / "weather.csv").iloc[60:]
+    weather.to_csv(tmp_path / "weather.csv", index=False)
+    boundaries = []
+    for features in (
+        FeatureConfiguration.ENERGY_ONLY,
+        FeatureConfiguration.ENERGY_WEATHER_CALENDAR,
+        FeatureConfiguration.PREDICTED_OCCUPANCY,
+        FeatureConfiguration.ORACLE_OCCUPANCY,
+    ):
+        _, _, split, _, _ = services_module._prepare_issue_table(
+            root=tmp_path,
+            building_id="academic",
+            feature_configuration=features,
+            horizon_name="10m",
+            lookback_hours=1,
+            energy_config=TEST_ENERGY_CONFIG,
+            analysis_period=("2024-01-01T00:00:00+00:00", "2024-01-10T23:50:00+00:00"),
+        )
+        boundaries.append(split)
+    assert all(value == boundaries[0] for value in boundaries)

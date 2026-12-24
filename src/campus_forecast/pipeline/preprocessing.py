@@ -76,6 +76,7 @@ class CausalImputer:
     _initial_values: dict[str, float] = field(default_factory=dict, init=False)
     _columns: list[str] = field(default_factory=list, init=False)
     _fitted: bool = field(default=False, init=False)
+    _fit_end: pd.Timestamp | None = field(default=None, init=False)
 
     def fit(self, frame: pd.DataFrame) -> CausalImputer:
         if self.strategy == ImputationStrategy.BACKWARD_FILL_OFFLINE:
@@ -87,6 +88,7 @@ class CausalImputer:
                 "Time interpolation is offline-only and cannot be fit for operational use"
             )
         self._columns = list(self.columns or frame.select_dtypes(include="number").columns)
+        self._fit_end = pd.to_datetime(frame["timestamp"], utc=True).max() if "timestamp" in frame and not frame.empty else None
         self._initial_values = {}
         for column in self._columns:
             if column not in frame:
@@ -108,7 +110,10 @@ class CausalImputer:
             if self.add_indicators:
                 output[f"{column}__missing"] = missing.astype("int8")
             values = pd.to_numeric(output[column], errors="coerce").tolist()
-            last = self._initial_values.get(column, np.nan)
+            # A full-history transform must not seed early missing values
+            # using the final training observation (which is in their future).
+            can_seed = self._fit_end is None or (not frame.empty and pd.to_datetime(frame["timestamp"], utc=True).min() > self._fit_end)
+            last = self._initial_values.get(column, np.nan) if can_seed else np.nan
             missing_run = 0
             for index, value in enumerate(values):
                 if pd.isna(value):

@@ -11,6 +11,7 @@ from campus_forecast.data.loader import (
     canonicalise_columns,
     discover_files,
     parse_timestamp,
+    read_official_building_power,
     read_table,
 )
 from campus_forecast.data.units import resolve_energy_column
@@ -160,7 +161,7 @@ def audit_frame(
 
     energy_values = _numeric_column(canonical, "energy_wh")
     if not energy_values.notna().any():
-        for candidate in ("energy_kwh", "power_w", "power_kw", "energy", "consumption"):
+        for candidate in ("energy_kwh", "power", "power_w", "power_kw", "energy", "consumption"):
             candidate_values = _numeric_column(canonical, candidate)
             if candidate_values.notna().any():
                 energy_values = candidate_values
@@ -260,6 +261,21 @@ def audit_directory(
             continue
         for path in paths:
             try:
+                if kind == "energy" and path.name == "all_buildings_power.csv":
+                    for building, frame in read_official_building_power(path):
+                        report = audit_frame(
+                            frame,
+                            source_name=f"{path}#{building}",
+                            source_kind=kind,
+                            timezone=timezone,
+                            energy_config=energy_config,
+                            building_id=building,
+                        )
+                        report.metadata["original_power_columns"] = frame.attrs[
+                            "original_power_columns"
+                        ]
+                        reports.append(report)
+                    continue
                 frame = read_table(path, max_bytes=max_file_bytes)
                 report = audit_frame(
                     frame,
@@ -268,24 +284,29 @@ def audit_directory(
                     timezone=timezone,
                     energy_config=energy_config if kind == "energy" else None,
                     building_id=(
-                        _infer_building_from_path(path)
-                        if kind in {"energy", "occupancy"}
-                        else None
+                        _infer_building_from_path(path) if kind in {"energy", "occupancy"} else None
                     ),
                 )
                 reports.append(report)
+                report.metadata["source_details"] = frame.attrs.copy()
             except (
                 Exception
             ) as exc:  # audit should explain bad files rather than stop at first file
                 failures.append({"path": str(path), "kind": kind, "error": str(exc)})
 
     energy_reports = [report for report in reports if report.source_kind == "energy"]
-    energy_ready = bool(energy_reports) and all(
-        report.metadata.get("measurement", {}).get("research_ready", False)
-        for report in energy_reports
+    energy_ready = (
+        bool(energy_reports)
+        and not failures
+        and all(
+            report.metadata.get("measurement", {}).get("research_ready", False)
+            and not any(issue.severity == "error" for issue in report.issues)
+            and not report.duplicate_timestamps
+            for report in energy_reports
+        )
     )
     return {
-        "audit_version": "0.1",
+        "audit_version": "0.2",
         "root": str(Path(root)),
         "discovered_files": {
             kind: [str(path) for path in paths]
@@ -295,6 +316,23 @@ def audit_directory(
         "unknown_files": [str(path) for path in discovered.get("unknown", [])],
         "reports": [report.to_dict() for report in reports],
         "coverage_by_kind": _merge_coverage(reports),
+        "building_availability": {
+            building: {
+                kind: [
+                    report.source_name
+                    for report in reports
+                    if report.source_kind == kind and building in report.buildings
+                ]
+                for kind in ("energy", "occupancy")
+            }
+            for building in sorted(
+                {building for report in reports for building in report.buildings}
+            )
+        },
+        "expected_building_count": 7,
+        "observed_energy_building_count": len(
+            {building for report in energy_reports for building in report.buildings}
+        ),
         "failures": failures,
         "weather_note": (
             "Weather coverage is reported as observed source coverage. No full-period weather values "

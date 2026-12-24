@@ -22,7 +22,7 @@ describe("dashboard interactions", () => {
         if (path === "/api/buildings") return response([{ building_id: "academic", name: "Academic", category: "academic", datasets: ["i_blend"] }]);
         if (path === "/api/experiments") return response([]);
         if (path === "/api/jobs/job-1") return response({ job_id: "job-1", status: "completed", result: {} });
-        if (init?.method === "POST" && path === "/api/energy/predict") return response({ job_id: "job-1", status: "queued", message: "queued" });
+        if (init?.method === "POST" && ["/api/energy/predict", "/api/experiments/probabilistic", "/api/experiments/robustness", "/api/experiments/transfer"].includes(path)) return response({ job_id: "job-1", status: "queued", message: "queued" });
         if (init?.method === "POST" && path === "/api/datasets/audit") return response({ research_ready: false, coverage_by_kind: {} });
         return response({ detail: `Unhandled test request: ${path}` }, false);
       }),
@@ -40,7 +40,76 @@ describe("dashboard interactions", () => {
       const body = JSON.parse(String(call?.[1]?.body));
       expect(body.energy_measurement.source_unit).toBe("W");
       expect(body.energy_measurement.semantics).toBe("instantaneous_power");
+      expect(body.energy_measurement.expected_interval_minutes).toBe(1);
     });
+  });
+
+  it("routes quantile forecasts through the probabilistic experiment endpoint", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /Energy forecasting/ }));
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "quantile_direct" } });
+    fireEvent.click(screen.getByRole("button", { name: /Generate forecast/ }));
+    await waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input) === "/api/experiments/probabilistic")).toBe(true));
+    expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input) === "/api/energy/predict")).toBe(false);
+  });
+
+  it("submits weather robustness with weather features and no occupancy corruption", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /Robustness/ }));
+    fireEvent.change(screen.getByLabelText("Corruption experiment"), { target: { value: "weather" } });
+    fireEvent.click(screen.getByRole("button", { name: /Run robustness experiment/ }));
+    await waitFor(() => {
+      const call = vi.mocked(fetch).mock.calls.find(([input]) => String(input) === "/api/experiments/robustness");
+      expect(call).toBeDefined();
+      const body = JSON.parse(String(call?.[1]?.body));
+      expect(body.feature_configuration).toBe("C_energy_weather_calendar");
+      expect(body.occupancy_missing_percent).toBe(0);
+      expect(body.weather_missing_percent).toBe(10);
+    });
+  });
+
+  it("shows zero completed folds before a transfer run", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /Cross-building/ }));
+    const label = screen.getByText("Completed target folds");
+    expect(label.parentElement?.textContent).toContain("0");
+    expect(label.parentElement?.textContent).toContain("7 planned");
+  });
+
+  it("counts completed folds within the selected saved suite", async () => {
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      if (String(input) === "/api/experiments") return response([
+        { experiment_id: "a1", dataset_id: "fixture", model_name: "transfer_random_forest", status: "completed", building_id: "A", metrics: {}, metadata: { model_architecture: { transfer_suite_id: "suite-a" } } },
+        { experiment_id: "a2", dataset_id: "fixture", model_name: "transfer_random_forest", status: "completed", building_id: "B", metrics: {}, metadata: { model_architecture: { transfer_suite_id: "suite-a" } } },
+        { experiment_id: "b1", dataset_id: "fixture", model_name: "transfer_random_forest", status: "completed", building_id: "C", metrics: {}, metadata: { model_architecture: { transfer_suite_id: "suite-b" } } },
+      ]);
+      return originalFetch(input, init);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /Cross-building/ }));
+    await waitFor(() => expect(screen.getByText("Completed target folds").parentElement?.textContent).toContain("2"));
+    expect(screen.getByText("Saved transfer runs").parentElement?.textContent).toContain("2");
+    fireEvent.change(screen.getByLabelText("Saved suite"), { target: { value: "suite-b" } });
+    expect(screen.getByText("Completed target folds").parentElement?.textContent).toContain("1");
+  });
+
+  it("compares persisted point and quantile metrics within one compatible cohort", async () => {
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+    const metadata = { dataset_version: "fixture-v1", target_unit: "Wh", forecast_horizon_steps: 1, test_period: { start: "2024-01-01" }, model_architecture: { evaluation_sample_hash: "fixture-cohort" } };
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      if (String(input) === "/api/experiments") return response([
+        { experiment_id: "q", dataset_id: "fixture", model_name: "quantile_direct_conformal", status: "completed", building_id: "A", feature_configuration: "A", metrics: { horizon_1_p50_mae: 1 }, metadata },
+        { experiment_id: "p", dataset_id: "fixture", model_name: "random_forest", status: "completed", building_id: "A", feature_configuration: "A", metrics: { horizon_1_mae: 2 }, metadata },
+        { experiment_id: "o", dataset_id: "fixture", model_name: "seasonal_naive_occupancy", status: "completed", building_id: "A", feature_configuration: "occupancy_forecast", metrics: { horizon_1_mae: 99999 }, metadata: { ...metadata, target_unit: "occupancy_count" } },
+      ]);
+      if (String(input).endsWith("/forecasts")) return response([]);
+      return originalFetch(input, init);
+    });
+    render(<App />);
+    expect(await screen.findByText("1.000")).toBeTruthy();
+    expect(screen.getByText("2.000")).toBeTruthy();
+    expect(screen.queryByText("99999.000")).toBeNull();
   });
 
   it("runs the dataset audit control and reports the result", async () => {

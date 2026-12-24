@@ -7,6 +7,7 @@ import json
 import random
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 
@@ -33,7 +34,12 @@ def seed_everything(seed: int) -> None:
 def json_dump(payload: Any, path: str | Path) -> Path:
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(
-        json.dumps(payload, indent=2, sort_keys=True, default=str), encoding="utf-8"
-    )
+    temporary = destination.with_name(destination.name + f".{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(
+            json.dumps(payload, indent=2, sort_keys=True, default=str), encoding="utf-8"
+        )
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
     return destination

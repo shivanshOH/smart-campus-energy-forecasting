@@ -1,0 +1,9 @@
+{
+  "prediction_rows": 23040,
+  "issues": 160,
+  "step_144_mae": 2726.7756595833334,
+  "stored_step_144_mae": 2726.775657454427,
+  "step_144_rmse": 3348.2825135945154,
+  "stored_step_144_rmse": 3348.2825178503413,
+  "checkpoint_bytes": 33237
+}

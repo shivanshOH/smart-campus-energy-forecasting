@@ -26,13 +26,16 @@ def chronological_split(
     ordered = frame.sort_values(timestamp_column).reset_index(drop=True)
     if ordered.empty:
         raise DataValidationError("Cannot split an empty frame")
-    n = len(ordered)
+    timeline = ordered[timestamp_column].drop_duplicates().reset_index(drop=True)
+    n = len(timeline)
     train_end_index = max(0, int(n * train_ratio) - 1)
     validation_end_index = max(train_end_index + 1, int(n * (train_ratio + validation_ratio)) - 1)
     validation_end_index = min(validation_end_index, n - 2 if n >= 2 else n - 1)
-    train = ordered.iloc[: train_end_index + 1].copy()
-    validation = ordered.iloc[train_end_index + 1 : validation_end_index + 1].copy()
-    test = ordered.iloc[validation_end_index + 1 :].copy()
+    train_cutoff = timeline.iloc[train_end_index]
+    validation_cutoff = timeline.iloc[validation_end_index]
+    train = ordered.loc[ordered[timestamp_column] <= train_cutoff].copy()
+    validation = ordered.loc[(ordered[timestamp_column] > train_cutoff) & (ordered[timestamp_column] <= validation_cutoff)].copy()
+    test = ordered.loc[ordered[timestamp_column] > validation_cutoff].copy()
     if train.empty or validation.empty or test.empty:
         raise DataValidationError("Chronological split needs enough rows for train/validation/test")
     boundaries = SplitBoundaries(

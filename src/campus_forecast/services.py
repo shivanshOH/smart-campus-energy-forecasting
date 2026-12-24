@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
 
-from campus_forecast.config import get_settings
-from campus_forecast.data.loader import IBlendLoader, discover_files, merge_modalities
+from campus_forecast.data.loader import (
+    IBlendLoader,
+    discover_files,
+    merge_modalities,
+    normalize_source,
+    read_official_building_power,
+)
 from campus_forecast.evaluation.experiments import ExperimentManager
 from campus_forecast.evaluation.metrics import evaluate_point, evaluate_probabilistic
 from campus_forecast.evaluation.robustness import (
@@ -22,6 +29,8 @@ from campus_forecast.evaluation.robustness import (
 from campus_forecast.evaluation.transfer import transferability_matrix
 from campus_forecast.exceptions import DataUnavailableError, DataValidationError
 from campus_forecast.models.baselines import (
+    LagBaselineForecaster,
+    NormalizedForecaster,
     sklearn_model_suite,
 )
 from campus_forecast.models.energy import DecodeLSTMRegressor, GRURegressor
@@ -38,7 +47,7 @@ from campus_forecast.pipeline.features import (
     feature_columns_for,
     make_issue_table,
 )
-from campus_forecast.pipeline.preprocessing import CausalImputer
+from campus_forecast.pipeline.preprocessing import CausalImputer, TrainOnlyMinMaxScaler
 from campus_forecast.pipeline.splits import chronological_split
 from campus_forecast.schema import (
     HORIZONS,
@@ -47,7 +56,7 @@ from campus_forecast.schema import (
     FeatureConfiguration,
     ImputationStrategy,
 )
-from campus_forecast.utils import stable_hash
+from campus_forecast.utils import json_dump, stable_hash
 
 BUILDING_CATEGORIES = {
     "academic": "academic",
@@ -56,10 +65,12 @@ BUILDING_CATEGORIES = {
     "lcb": "academic",
     "library": "library",
     "lib": "library",
+    "lb": "library",
     "dining": "dining",
     "db": "dining",
     "facilities": "facilities",
     "fb": "facilities",
+    "srb": "facilities",
     "boys": "hostel",
     "boys_hostel": "hostel",
     "bh": "hostel",
@@ -83,16 +94,74 @@ def load_dataset_directory(
     timezone: str = "Asia/Kolkata",
     energy_config: EnergyMeasurementConfig | None = None,
     require_energy: bool = True,
+    building_id: str | None = None,
 ) -> dict[str, pd.DataFrame | None]:
     """Load a conventional I-BLEND directory without inventing absent modalities."""
 
     discovered = discover_files(root)
+    from campus_forecast.data.provenance import source_provenance
+
+    provenance = source_provenance(root, discovered)
     loader = IBlendLoader(timezone=timezone)
 
     def load_many(kind: str) -> pd.DataFrame | None:
         frames: list[pd.DataFrame] = []
         for path in discovered.get(kind, []):
+            if kind == "energy" and path.name == "all_buildings_power.csv":
+                from campus_forecast.data.coverage import energy_coverage_grid
+
+                if energy_config is None:
+                    raise DataValidationError(
+                        "Official power requires an explicit measurement configuration"
+                    )
+                for building, raw in read_official_building_power(path, building_id):
+                    from campus_forecast.data.download import file_hashes
+
+                    cache_id = stable_hash(
+                        {
+                            "sources": provenance["fingerprint"],
+                            "measurement": energy_config.to_dict(),
+                            "building": building,
+                            "grid_protocol": "duration-v1",
+                        }
+                    )
+                    cache = Path("data/processed/i_blend") / f"{cache_id}.csv"
+                    metadata_path = cache.with_suffix(".json")
+                    if cache.exists() and metadata_path.exists():
+                        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                        if file_hashes(cache)[0] == metadata["sha256"]:
+                            grid = pd.read_csv(cache, float_precision="round_trip")
+                            grid["timestamp"] = pd.to_datetime(grid["timestamp"], utc=True)
+                            grid.attrs.update(metadata["attributes"])
+                            frames.append(grid)
+                            continue
+                    converted = normalize_source(
+                        raw,
+                        source_kind="energy",
+                        building_id=building,
+                        timezone=timezone,
+                        energy_config=energy_config,
+                    )
+                    grid = energy_coverage_grid(converted, energy_config)
+                    grid.attrs.update(converted.attrs)
+                    cache.parent.mkdir(parents=True, exist_ok=True)
+                    temporary = cache.with_name(cache.name + f".{uuid4().hex}.tmp")
+                    try:
+                        grid.to_csv(temporary, index=False)
+                        metadata = {
+                            "sha256": file_hashes(temporary)[0],
+                            "attributes": grid.attrs,
+                            "source_fingerprint": provenance["fingerprint"],
+                        }
+                        temporary.replace(cache)
+                        json_dump(metadata, metadata_path)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+                    frames.append(grid)
+                continue
             building = _infer_building(path) if kind in {"energy", "occupancy"} else None
+            if building_id is not None and building is not None and building != building_id:
+                continue
             try:
                 frames.append(
                     loader.load(
@@ -111,6 +180,7 @@ def load_dataset_directory(
             pd.concat(frames, ignore_index=True).sort_values("timestamp").reset_index(drop=True)
         )
         combined.attrs.update(frames[0].attrs)
+        combined.attrs["source_provenance"] = provenance
         return combined
 
     energy = load_many("energy") if require_energy else None
@@ -133,6 +203,9 @@ def _occupancy_prediction_table(
     lookback_steps: int = 144,
     seasonal_steps: int = 144,
     interval_minutes: int = 10,
+    refit_interval_steps: int = 144,
+    include_training_issues: bool = True,
+    random_seed: int = 42,
 ) -> pd.DataFrame:
     """Create occupancy predictions keyed by issue and target timestamp."""
 
@@ -154,16 +227,68 @@ def _occupancy_prediction_table(
         forecaster.fit(output)
         return forecaster.predict(issue_rows, horizon_steps=horizon_steps)
     if model_key in {"tree", "hist_gradient_boosting", "lightgbm"}:
-        train_frame = output.loc[output["timestamp"] <= train_end].copy()
-        forecaster = TreeOccupancyForecaster(
-            lookback_steps=lookback_steps,
-        )
-        forecaster.fit(train_frame, horizon_steps=horizon_steps)
         minimum_issue_time = pd.Timestamp(output["timestamp"].min()) + pd.Timedelta(
             minutes=interval_minutes * lookback_steps
         )
         issue_rows = issue_rows.loc[issue_rows["timestamp"] >= minimum_issue_time]
-        return forecaster.predict(output, issue_rows, horizon_steps=horizon_steps)
+        if not include_training_issues:
+            issue_rows = issue_rows.loc[issue_rows["timestamp"] > train_end]
+        # Expanding-window blocks: refit at the first issue in each block,
+        # using labels strictly earlier than that issue. Reusing that fitted
+        # model within the block remains out of sample for EVERY issue.
+        predictions = []
+        forecaster = None
+        last_fit_issue = None
+        fitted_cutoff = None
+        frozen = False
+        fallback = SeasonalNaiveOccupancyForecaster(
+            seasonal_steps=seasonal_steps, interval_minutes=interval_minutes
+        ).fit(output)
+        for issue, rows in issue_rows.groupby("timestamp", sort=True):
+            validation_or_test = issue > train_end
+            should_refit = (validation_or_test and not frozen) or (
+                not validation_or_test
+                and (
+                    last_fit_issue is None
+                    or issue - last_fit_issue
+                    >= pd.Timedelta(minutes=refit_interval_steps * interval_minutes)
+                )
+            )
+            if should_refit:
+                allowed = output.loc[
+                    (output["timestamp"] < issue) & (output["timestamp"] <= train_end)
+                ]
+                candidate = TreeOccupancyForecaster(
+                    lookback_steps=lookback_steps, random_state=random_seed
+                )
+                try:
+                    candidate.fit(allowed, horizon_steps=horizon_steps)
+                    forecaster = candidate
+                    fitted_cutoff = allowed["timestamp"].max()
+                except DataValidationError:
+                    forecaster = None
+                last_fit_issue = issue
+                frozen = validation_or_test
+            for _, row in rows.iterrows():
+                one_issue = pd.DataFrame([row])
+                if forecaster is None:
+                    result = fallback.predict(one_issue, horizon_steps=horizon_steps)
+                    result["generation_method"] = "causal_seasonal_warmup"
+                else:
+                    try:
+                        result = forecaster.predict(output, one_issue, horizon_steps=horizon_steps)
+                    except DataValidationError:
+                        continue
+                    result["generation_method"] = (
+                        "expanding_window_tree"
+                        if not validation_or_test
+                        else "frozen_training_tree"
+                    )
+                result["fit_target_end"] = fitted_cutoff if forecaster is not None else pd.NaT
+                predictions.append(result)
+        if not predictions:
+            raise DataUnavailableError("No causal occupancy prediction windows")
+        return pd.concat(predictions, ignore_index=True)
     raise DataValidationError(f"Unknown occupancy model {model_name!r}; use seasonal_naive or tree")
 
 
@@ -210,6 +335,8 @@ def _model_for_name(name: str, random_seed: int):
         "rf": "random_forest",
     }
     key = aliases.get(name.lower(), name.lower())
+    if key in {"persistence", "seasonal_naive"}:
+        return LagBaselineForecaster(seasonal_steps=144 if key == "seasonal_naive" else None), key
     if key in {"lstm", "decode_lstm", "decode_style_lstm", "decode-style-lstm"}:
         return DecodeLSTMRegressor(seed=random_seed), "decode_lstm"
     if key in {"gru", "decode_gru"}:
@@ -266,6 +393,76 @@ def _period_dict(frame: pd.DataFrame) -> dict[str, str]:
     }
 
 
+def _partition_masks(table, boundaries):
+    first = pd.to_datetime(table.target_timestamps.iloc[:, 0], utc=True)
+    last = pd.to_datetime(table.target_timestamps.iloc[:, -1], utc=True)
+    issue = pd.to_datetime(table.issue_timestamps, utc=True)
+    return (
+        last <= boundaries.train_end,
+        (issue >= boundaries.train_end)
+        & (first > boundaries.train_end)
+        & (last <= boundaries.validation_end),
+        (issue >= boundaries.validation_end)
+        & (first > boundaries.validation_end)
+        & (last <= boundaries.test_end),
+    )
+
+
+def _persist_forecasts(
+    record, table, mask, predictions, experiment_root, *, quantiles=None, lower=None, upper=None
+):
+    """Persist all scored issue/horizon pairs; previews are only a UI subset."""
+    actual = table.targets.loc[mask].to_numpy()
+    horizons = actual.shape[1]
+    frame = pd.DataFrame(
+        {
+            "building_id": np.repeat(table.building_ids.loc[mask].to_numpy(), horizons),
+            "issue_timestamp": np.repeat(
+                table.issue_timestamps.loc[mask].astype(str).to_numpy(), horizons
+            ),
+            "target_timestamp": table.target_timestamps.loc[mask]
+            .astype(str)
+            .to_numpy()
+            .reshape(-1),
+            "horizon_step": np.tile(np.arange(1, horizons + 1), len(actual)),
+            "actual": actual.reshape(-1),
+            "p50": np.asarray(predictions).reshape(-1),
+        }
+    )
+    if quantiles is not None:
+        for q, name in ((0.1, "p10"), (0.9, "p90")):
+            frame[name] = quantiles[q].reshape(-1)
+    if lower is not None:
+        frame["calibrated_lower"] = np.asarray(lower).reshape(-1)
+        frame["calibrated_upper"] = np.asarray(upper).reshape(-1)
+    path = Path(experiment_root).parent / "predictions" / f"{record.experiment_id}.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_csv(path, index=False)
+    record.model_architecture["predictions_path"] = str(path)
+    record.model_architecture["scored_pairs"] = len(frame)
+    record.model_architecture["evaluation_sample_hash"] = stable_hash(
+        frame[
+            ["building_id", "issue_timestamp", "target_timestamp", "horizon_step", "actual"]
+        ].to_dict("list")
+    )
+    occupancy = getattr(table, "occupancy_predictions", None)
+    if occupancy is not None:
+        observed = getattr(table, "observed_occupancy", None)
+        if observed is not None:
+            occupancy = occupancy.merge(
+                observed.rename(columns={"timestamp": "timestamp", "occupancy": "actual"}),
+                on=["building_id", "timestamp"],
+                how="left",
+                validate="many_to_one",
+            )
+        occupancy_path = path.with_name(record.experiment_id + "-occupancy-features.csv")
+        occupancy.to_csv(occupancy_path, index=False)
+        record.model_architecture["occupancy_features_path"] = str(occupancy_path)
+        record.model_architecture["occupancy_training_protocol"] = (
+            "expanding-window refit every 144 issues; strict earlier target cutoff; causal seasonal warmup; frozen complete-training fit for validation/test"
+        )
+
+
 def run_occupancy_experiment(
     *,
     root: str | Path,
@@ -277,12 +474,13 @@ def run_occupancy_experiment(
     model_name: str = "seasonal_naive",
     lookback_hours: int = 24,
     experiment_root: str | Path = "artifacts/experiments",
+    analysis_period: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate the causal seasonal-naive occupancy stage independently."""
 
     if horizon_name not in HORIZONS:
         raise DataValidationError(f"Unknown horizon: {horizon_name}")
-    sources = load_dataset_directory(root, require_energy=False)
+    sources = load_dataset_directory(root, require_energy=False, building_id=building_id)
     if sources["occupancy"] is None:
         raise DataUnavailableError("No occupancy source files were found")
     occupancy = sources["occupancy"].copy()
@@ -291,6 +489,12 @@ def run_occupancy_experiment(
     if occupancy.empty:
         raise DataUnavailableError(f"No occupancy observations for building {building_id!r}")
     occupancy = occupancy.sort_values(["building_id", "timestamp"]).reset_index(drop=True)
+    if analysis_period is not None:
+        occupancy = occupancy.loc[
+            occupancy.timestamp.between(
+                pd.Timestamp(analysis_period[0]), pd.Timestamp(analysis_period[1])
+            )
+        ].copy()
     train, validation, test, boundaries = chronological_split(occupancy)
     horizon_steps = HORIZONS[horizon_name].steps
     issue_rows = test.iloc[:-horizon_steps] if len(test) > horizon_steps else test.iloc[0:0]
@@ -302,6 +506,8 @@ def run_occupancy_experiment(
         horizon_steps=horizon_steps,
         model_name=model_name,
         lookback_steps=max(1, lookback_hours * 6),
+        include_training_issues=False,
+        random_seed=random_seed,
     )
     predictions = predictions.loc[
         predictions["issue_timestamp"].isin(pd.to_datetime(issue_rows["timestamp"], utc=True))
@@ -346,6 +552,9 @@ def run_occupancy_experiment(
                 "model": f"{model_name}_occupancy",
                 "horizon": horizon_name,
                 "seed": random_seed,
+                "version": dataset_version,
+                "boundaries": str(boundaries),
+                "lookback": lookback_hours,
             }
         ),
         dataset_id=dataset_id,
@@ -375,12 +584,25 @@ def run_occupancy_experiment(
         measurement_metadata={
             "target_unit": "occupancy_count",
             "occupancy_model": model_name,
+            "occupancy_random_seed": random_seed,
+            "source_provenance": occupancy.attrs.get("source_provenance", {}),
         },
         metrics=metrics,
         status="completed",
         data_is_demo=False,
     )
     manager = ExperimentManager(experiment_root)
+    scored = predictions.copy()
+    scored["actual"] = [
+        actual_lookup.get((row.building_id, row.timestamp), np.nan) for row in scored.itertuples()
+    ]
+    scored = scored.dropna(subset=["actual"]).rename(
+        columns={"timestamp": "target_timestamp", "occupancy_pred": "p50"}
+    )
+    prediction_path = Path(experiment_root).parent / "predictions" / f"{record.experiment_id}.csv"
+    prediction_path.parent.mkdir(parents=True, exist_ok=True)
+    scored.to_csv(prediction_path, index=False)
+    record.model_architecture["predictions_path"] = str(prediction_path)
     manager.save(record)
     return record.to_dict()
 
@@ -394,10 +616,11 @@ def _prepare_issue_table(
     lookback_hours: int,
     energy_config: EnergyMeasurementConfig | None = None,
     occupancy_model_name: str = "seasonal_naive",
+    analysis_period: tuple[str, str] | None = None,
 ) -> tuple[Any, pd.DataFrame, Any, int, int]:
     """Load, align and window one experiment without fitting a model."""
 
-    sources = load_dataset_directory(root, energy_config=energy_config)
+    sources = load_dataset_directory(root, energy_config=energy_config, building_id=building_id)
     occupancy_configurations = {
         FeatureConfiguration.HISTORICAL_OCCUPANCY,
         FeatureConfiguration.PREDICTED_OCCUPANCY,
@@ -415,14 +638,58 @@ def _prepare_issue_table(
         interval="10min",
         energy_config=energy_config,
     )
+    merged.attrs["source_provenance"] = sources["energy"].attrs.get("source_provenance", {})
     if building_id is not None:
         merged = merged.loc[merged["building_id"].astype(str) == str(building_id)].copy()
     if merged.empty:
         raise DataUnavailableError(f"No aligned observations for building {building_id!r}")
+    if analysis_period is not None:
+        merged = merged.loc[
+            merged["timestamp"].between(
+                pd.Timestamp(analysis_period[0]), pd.Timestamp(analysis_period[1])
+            )
+        ].copy()
+        if merged.empty:
+            raise DataUnavailableError("No source observations in the requested analysis period")
+    required_modalities = []
+    if feature_configuration in {
+        FeatureConfiguration.ENERGY_WEATHER_CALENDAR,
+        FeatureConfiguration.HISTORICAL_OCCUPANCY,
+        FeatureConfiguration.PREDICTED_OCCUPANCY,
+        FeatureConfiguration.ORACLE_OCCUPANCY,
+    }:
+        required_modalities.append(("weather", ("temperature_c", "humidity_pct")))
+    if feature_configuration in occupancy_configurations:
+        required_modalities.append(("occupancy", ("occupancy",)))
+    # Establish overlap before splitting so a four-month weather source is
+    # evaluated over those months, rather than carried across missing years.
+    for modality, columns in required_modalities:
+        if any(column not in merged for column in columns):
+            raise DataUnavailableError(
+                f"{modality} features are unavailable for this configuration"
+            )
+        supported = merged.loc[merged[list(columns)].notna().all(axis=1), "timestamp"]
+        if supported.empty:
+            raise DataUnavailableError(f"No observed {modality} coverage for this building")
+        if analysis_period is None:
+            merged = merged.loc[
+                merged["timestamp"].between(supported.min(), supported.max())
+            ].copy()
+    merged.attrs["modality_overlap_period"] = _period_dict(merged)
+    merged.attrs["calendar_source"] = (
+        "institute_source"
+        if sources["calendar"] is not None
+        else "weekday_proxy_no_institute_calendar"
+    )
     energy_column = str(merged.attrs.get("energy_column", "energy_wh"))
     _, _, _, boundaries = chronological_split(
         merged[["timestamp", energy_column]].drop_duplicates()
     )
+    observed_occupancy = (
+        merged[["building_id", "timestamp", "occupancy"]].copy() if "occupancy" in merged else None
+    )
+    if observed_occupancy is not None:
+        merged["occupancy_observed"] = merged["occupancy"].notna()
     # I-BLEND weather is commonly coarser than the ten-minute grid. Causal
     # carry-forward is applied only after fitting each imputer on the training
     # period; it does not interpolate from future observations.
@@ -434,19 +701,21 @@ def _prepare_issue_table(
         imputed_pieces: list[pd.DataFrame] = []
         for _, group in merged.groupby("building_id", sort=False):
             train_group = group.loc[group["timestamp"] <= boundaries.train_end]
-            imputer = CausalImputer(columns=imputation_columns)
-            imputer.fit(train_group)
-            imputed_pieces.append(imputer.transform(group))
+            imputed = group.copy()
+            for column in imputation_columns:
+                imputer = CausalImputer(
+                    columns=[column], max_forward_gap=6 if column == "occupancy" else 3
+                )
+                imputer.fit(train_group)
+                imputed = imputer.transform(imputed)
+            imputed_pieces.append(imputed)
         merged = (
             pd.concat(imputed_pieces, ignore_index=True)
             .sort_values(["building_id", "timestamp"])
             .reset_index(drop=True)
         )
         merged.attrs.update(merged_attrs)
-    if feature_configuration in {
-        FeatureConfiguration.PREDICTED_OCCUPANCY,
-        FeatureConfiguration.ORACLE_OCCUPANCY,
-    }:
+    if feature_configuration == FeatureConfiguration.PREDICTED_OCCUPANCY:
         occupancy_predictions = _occupancy_prediction_table(
             merged,
             train_end=pd.Timestamp(boundaries.train_end),
@@ -467,14 +736,11 @@ def _prepare_issue_table(
         predicted_occupancy=occupancy_predictions,
         energy_column=energy_column,
     )
+    table.occupancy_predictions = occupancy_predictions
+    table.observed_occupancy = observed_occupancy
     if table.features.empty:
         raise DataUnavailableError("No complete, regular issue windows were available")
-    target_end = pd.to_datetime(table.target_timestamps.iloc[:, -1], utc=True)
-    train_mask = target_end <= boundaries.train_end
-    validation_mask = (target_end > boundaries.train_end) & (
-        target_end <= boundaries.validation_end
-    )
-    test_mask = (target_end > boundaries.validation_end) & (target_end <= boundaries.test_end)
+    train_mask, validation_mask, test_mask = _partition_masks(table, boundaries)
     if not train_mask.any() or not validation_mask.any() or not test_mask.any():
         raise DataUnavailableError(
             "The selected data has too few complete windows for all three splits"
@@ -496,6 +762,7 @@ def run_training_experiment(
     energy_config: EnergyMeasurementConfig | None = None,
     occupancy_model_name: str = "seasonal_naive",
     experiment_root: str | Path = "artifacts/experiments",
+    analysis_period: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Train one direct multi-horizon experiment and persist honest metrics."""
 
@@ -509,22 +776,37 @@ def run_training_experiment(
         lookback_hours=lookback_hours,
         energy_config=energy_config,
         occupancy_model_name=occupancy_model_name,
+        analysis_period=analysis_period,
     )
     energy_column = str(merged.attrs.get("energy_column", "energy_wh"))
-    target_end = pd.to_datetime(table.target_timestamps.iloc[:, -1], utc=True)
-    train_mask = target_end <= boundaries.train_end
-    validation_mask = (target_end > boundaries.train_end) & (
-        target_end <= boundaries.validation_end
-    )
-    test_mask = (target_end > boundaries.validation_end) & (target_end <= boundaries.test_end)
+    train_mask, validation_mask, test_mask = _partition_masks(table, boundaries)
 
     model, canonical_model_name = _model_for_name(model_name, random_seed)
     started = time.perf_counter()
     is_sequence_model = canonical_model_name in {"decode_lstm", "gru"}
+    normalization = {}
+    experiment_identity = stable_hash(
+        {
+            "dataset": dataset_id,
+            "version": dataset_version,
+            "building": building_id,
+            "model": canonical_model_name,
+            "features": feature_configuration.value,
+            "seed": random_seed,
+            "horizon": horizon_name,
+            "lookback": lookback_hours,
+            "measurement": energy_config.to_dict() if energy_config else {},
+            "occupancy_model": occupancy_model_name,
+            "boundaries": str(boundaries),
+            "source_fingerprint": merged.attrs.get("source_provenance", {}).get("fingerprint"),
+            "protocol": "coverage-oof-normalized-v2",
+        }
+    )
     checkpoint_suffix = "pt" if is_sequence_model else "joblib"
     checkpoint_path = (
-        get_settings().checkpoints_dir
-        / f"{canonical_model_name}-{stable_hash({dataset_id, building_id, horizon_name})}.{checkpoint_suffix}"
+        Path(experiment_root).parent
+        / "checkpoints"
+        / f"{canonical_model_name}-{experiment_identity}.{checkpoint_suffix}"
     )
     if is_sequence_model:
         sequence_features = _issue_table_to_sequences(
@@ -533,21 +815,68 @@ def run_training_experiment(
             energy_column=energy_column,
             lookback_steps=lookback_steps,
         )
+        feature_names = [
+            *feature_columns_for(feature_configuration, energy_column=energy_column),
+            *sorted(column for column in table.features if str(column).startswith("future_")),
+        ]
+        feature_scaler = TrainOnlyMinMaxScaler().fit(
+            pd.DataFrame(
+                sequence_features[train_mask.to_numpy()].reshape(-1, len(feature_names)),
+                columns=feature_names,
+            )
+        )
+        target_scaler = TrainOnlyMinMaxScaler().fit(table.targets.loc[train_mask])
+        sequence_features = (
+            feature_scaler.transform(
+                pd.DataFrame(
+                    sequence_features.reshape(-1, len(feature_names)), columns=feature_names
+                )
+            )
+            .to_numpy()
+            .reshape(sequence_features.shape)
+            .astype(np.float32)
+        )
+        scaled_targets = target_scaler.transform(table.targets)
+        normalization = {
+            "fit_partition": "training_only",
+            "features": feature_scaler.state_dict(),
+            "targets": target_scaler.state_dict(),
+        }
         model.checkpoint_path = checkpoint_path
+        fit_started = time.perf_counter()
         model.fit(
             sequence_features[train_mask.to_numpy()],
-            table.targets.loc[train_mask].to_numpy(),
+            scaled_targets.loc[train_mask].to_numpy(),
             validation=(
                 sequence_features[validation_mask.to_numpy()],
-                table.targets.loc[validation_mask].to_numpy(),
+                scaled_targets.loc[validation_mask].to_numpy(),
             ),
         )
+        fit_duration = time.perf_counter() - fit_started
         predictions = model.predict(sequence_features[test_mask.to_numpy()])
+        predictions = target_scaler.inverse_transform(
+            pd.DataFrame(predictions, columns=table.targets.columns)
+        ).to_numpy()
+        if checkpoint_path.exists() and hasattr(model, "torch"):
+            model.save_checkpoint(checkpoint_path, normalization=normalization)
     else:
+        if isinstance(model, LagBaselineForecaster):
+            model.feature_columns = list(table.features)
+        else:
+            model = NormalizedForecaster(
+                model, list(table.features.columns), list(table.targets.columns)
+            )
+        fit_started = time.perf_counter()
         model.fit(
             table.features.loc[train_mask].to_numpy(), table.targets.loc[train_mask].to_numpy()
         )
+        fit_duration = time.perf_counter() - fit_started
         predictions = model.predict(table.features.loc[test_mask].to_numpy())
+        normalization = (
+            model.scaler_metadata()
+            if hasattr(model, "scaler_metadata")
+            else {"not_applicable": "parameter_free_baseline"}
+        )
     actual = table.targets.loc[test_mask].to_numpy()
     metrics: dict[str, float | None] = {}
     for index in range(horizon_steps):
@@ -580,25 +909,36 @@ def run_training_experiment(
         & (merged["timestamp"] <= boundaries.test_end)
     ]
     if not is_sequence_model:
-        try:
-            import joblib
+        import joblib
 
-            checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_checkpoint = checkpoint_path.with_suffix(".tmp")
+        try:
             joblib.dump(
                 {
                     "model": model,
                     "feature_columns": list(table.features.columns),
                     "reference_features": table.features.loc[test_mask].head(1),
+                    "explanation_features": table.features.loc[test_mask].head(64),
+                    "explanation_targets": table.targets.loc[test_mask].head(64),
+                    "normalization": normalization,
                 },
-                checkpoint_path,
+                temporary_checkpoint,
             )
+            joblib.load(temporary_checkpoint)  # Verify genuine loadability before publishing.
+            temporary_checkpoint.replace(checkpoint_path)
         except Exception:
-            checkpoint_path = None
+            temporary_checkpoint.unlink(missing_ok=True)
+            raise
     model_architecture = {
         "family": "pytorch_sequence" if is_sequence_model else "sklearn_direct",
         "one_estimator_per_horizon": not is_sequence_model,
         "feature_columns": list(table.features.columns),
         "forecast_preview": point_preview,
+        "normalization": normalization,
+        "total_model_workflow_seconds": time.perf_counter() - started,
+        "modality_overlap_period": merged.attrs.get("modality_overlap_period"),
+        "calendar_source": merged.attrs.get("calendar_source"),
     }
     if is_sequence_model:
         model_architecture.update(
@@ -633,16 +973,7 @@ def run_training_experiment(
             }
         )
     record = ExperimentRecord(
-        experiment_id=stable_hash(
-            {
-                "dataset": dataset_id,
-                "building": building_id,
-                "model": canonical_model_name,
-                "horizon": horizon_name,
-                "features": feature_configuration.value,
-                "seed": random_seed,
-            }
-        ),
+        experiment_id=experiment_identity,
         dataset_id=dataset_id,
         dataset_version=dataset_version,
         building_id=building_id,
@@ -668,14 +999,17 @@ def run_training_experiment(
             "energy_measurement_config": merged.attrs.get("energy_measurement_config", {}),
             "energy_conversion_summary": merged.attrs.get("energy_conversion_summary", {}),
             "occupancy_model": occupancy_model_name,
+            "source_provenance": merged.attrs.get("source_provenance", {}),
+            "processed_interval_minutes": 10,
         },
         metrics=metrics,
-        training_duration_seconds=time.perf_counter() - started,
+        training_duration_seconds=fit_duration,
         checkpoint_path=str(checkpoint_path) if checkpoint_path else None,
         status="completed",
         data_is_demo=False,
     )
     manager = ExperimentManager(experiment_root)
+    _persist_forecasts(record, table, test_mask, predictions, experiment_root)
     manager.save(record)
     return record.to_dict()
 
@@ -693,6 +1027,7 @@ def run_probabilistic_experiment(
     energy_config: EnergyMeasurementConfig | None = None,
     occupancy_model_name: str = "seasonal_naive",
     experiment_root: str | Path = "artifacts/experiments",
+    analysis_period: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Train quantile models, calibrate on validation, and score untouched test data."""
 
@@ -706,13 +1041,9 @@ def run_probabilistic_experiment(
         lookback_hours=lookback_hours,
         energy_config=energy_config,
         occupancy_model_name=occupancy_model_name,
+        analysis_period=analysis_period,
     )
-    target_end = pd.to_datetime(table.target_timestamps.iloc[:, -1], utc=True)
-    train_mask = target_end <= boundaries.train_end
-    validation_mask = (target_end > boundaries.train_end) & (
-        target_end <= boundaries.validation_end
-    )
-    test_mask = (target_end > boundaries.validation_end) & (target_end <= boundaries.test_end)
+    train_mask, validation_mask, test_mask = _partition_masks(table, boundaries)
     model = QuantileDirectForecaster(random_state=random_seed)
     started = time.perf_counter()
     model.fit(table.features.loc[train_mask].to_numpy(), table.targets.loc[train_mask].to_numpy())
@@ -745,6 +1076,25 @@ def run_probabilistic_experiment(
                 ).items()
             }
         )
+        # Pinball losses evaluate the fitted quantiles, not expanded bounds.
+        raw_metrics = evaluate_probabilistic(
+            table.targets.loc[test_mask].to_numpy()[:, horizon],
+            test_prediction[0.1][:, horizon],
+            test_prediction[0.5][:, horizon],
+            test_prediction[0.9][:, horizon],
+        )
+        for key, value in raw_metrics.items():
+            if key.startswith("pinball_"):
+                metrics[f"horizon_{horizon + 1}_{key}"] = value
+        metrics.update(
+            {
+                f"horizon_{horizon + 1}_p50_{key}": value
+                for key, value in evaluate_point(
+                    table.targets.loc[test_mask].to_numpy()[:, horizon],
+                    test_prediction[0.5][:, horizon],
+                ).items()
+            }
+        )
     probabilistic_preview = []
     test_issue_timestamps = table.issue_timestamps.loc[test_mask].tolist()
     test_target_timestamps = table.target_timestamps.loc[test_mask].to_numpy()
@@ -758,9 +1108,11 @@ def run_probabilistic_experiment(
                         "horizon_step": horizon + 1,
                         "timestamp": str(test_target_timestamps[row_index, horizon]),
                         "actual": float(test_actual[row_index, horizon]),
-                        "p10": float(calibrated_lower[horizon][row_index]),
+                        "p10": float(test_prediction[0.1][row_index, horizon]),
                         "p50": float(test_prediction[0.5][row_index, horizon]),
-                        "p90": float(calibrated_upper[horizon][row_index]),
+                        "p90": float(test_prediction[0.9][row_index, horizon]),
+                        "calibrated_lower": float(calibrated_lower[horizon][row_index]),
+                        "calibrated_upper": float(calibrated_upper[horizon][row_index]),
                     }
                     for horizon in range(horizon_steps)
                 ],
@@ -775,6 +1127,12 @@ def run_probabilistic_experiment(
                 "horizon": horizon_name,
                 "features": feature_configuration.value,
                 "seed": random_seed,
+                "version": dataset_version,
+                "lookback": lookback_hours,
+                "measurement": energy_config.to_dict() if energy_config else {},
+                "source_fingerprint": merged.attrs.get("source_provenance", {}).get("fingerprint"),
+                "protocol": "quantile-raw-calibrated-v2",
+                "boundaries": str(boundaries),
             }
         ),
         dataset_id=dataset_id,
@@ -813,6 +1171,8 @@ def run_probabilistic_experiment(
             "energy_measurement_config": merged.attrs.get("energy_measurement_config", {}),
             "energy_conversion_summary": merged.attrs.get("energy_conversion_summary", {}),
             "occupancy_model": occupancy_model_name,
+            "source_provenance": merged.attrs.get("source_provenance", {}),
+            "processed_interval_minutes": 10,
         },
         metrics=metrics,
         training_duration_seconds=time.perf_counter() - started,
@@ -820,6 +1180,32 @@ def run_probabilistic_experiment(
         data_is_demo=False,
     )
     manager = ExperimentManager(experiment_root)
+    _persist_forecasts(
+        record,
+        table,
+        test_mask,
+        test_prediction[0.5],
+        experiment_root,
+        quantiles=test_prediction,
+        lower=np.column_stack(calibrated_lower),
+        upper=np.column_stack(calibrated_upper),
+    )
+    import joblib
+
+    checkpoint = Path(experiment_root).parent / "checkpoints" / f"{record.experiment_id}.joblib"
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    temporary = checkpoint.with_suffix(".tmp")
+    joblib.dump(
+        {
+            "model": model,
+            "calibration_adjustments": calibration_adjustments,
+            "feature_columns": list(table.features),
+        },
+        temporary,
+    )
+    joblib.load(temporary)
+    temporary.replace(checkpoint)
+    record.checkpoint_path = str(checkpoint)
     manager.save(record)
     return record.to_dict()
 
@@ -869,8 +1255,39 @@ def run_robustness_experiment(
     energy_config: EnergyMeasurementConfig | None = None,
     occupancy_model_name: str = "seasonal_naive",
     experiment_root: str | Path = "artifacts/experiments",
+    analysis_period: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Score clean and corrupted data on the same leakage-safe test period."""
+
+    uses_occupancy = feature_configuration in {
+        FeatureConfiguration.PREDICTED_OCCUPANCY,
+        FeatureConfiguration.HISTORICAL_OCCUPANCY,
+    }
+    uses_weather = feature_configuration in {
+        FeatureConfiguration.ENERGY_WEATHER_CALENDAR,
+        FeatureConfiguration.PREDICTED_OCCUPANCY,
+        FeatureConfiguration.HISTORICAL_OCCUPANCY,
+    }
+    if (
+        corruption.occupancy_missing_percent or corruption.occupancy_noise_std
+    ) and not uses_occupancy:
+        raise DataValidationError(
+            "Occupancy corruption requires occupancy features actually used by the model"
+        )
+    if corruption.weather_missing_percent and not uses_weather:
+        raise DataValidationError(
+            "Weather corruption requires weather features actually used by the model"
+        )
+    if feature_configuration == FeatureConfiguration.ORACLE_OCCUPANCY:
+        raise DataValidationError(
+            "Robustness requires an operational configuration, not oracle occupancy"
+        )
+    if corruption.outage_hours and any(
+        (column == "occupancy" and not uses_occupancy)
+        or (column in {"temperature_c", "humidity_pct"} and not uses_weather)
+        for column in corruption.outage_column_groups
+    ):
+        raise DataValidationError("Outage columns must be features used by the model")
 
     table, merged, boundaries, lookback_steps, horizon_steps = _prepare_issue_table(
         root=root,
@@ -880,14 +1297,44 @@ def run_robustness_experiment(
         lookback_hours=lookback_hours,
         energy_config=energy_config,
         occupancy_model_name=occupancy_model_name,
+        analysis_period=analysis_period,
     )
     clean_train = merged.loc[merged["timestamp"] <= boundaries.train_end].copy()
-    corrupted_frame = corrupt_frame(merged, corruption)
+    # Select outages within the evaluated period, preserving training/validation.
+    corrupted_frame = (
+        pd.concat(
+            [
+                merged.loc[merged["timestamp"] <= boundaries.validation_end],
+                corrupt_frame(
+                    merged.loc[merged["timestamp"] > boundaries.validation_end].reset_index(
+                        drop=True
+                    ),
+                    corruption,
+                ),
+            ],
+            ignore_index=True,
+        )
+        .sort_values(["building_id", "timestamp"])
+        .reset_index(drop=True)
+    )
+    sensor_columns = [c for c in ("occupancy", "temperature_c", "humidity_pct") if c in merged]
+    raw_clean = merged.set_index(["building_id", "timestamp"])[sensor_columns]
+    raw_corrupted = corrupted_frame.set_index(["building_id", "timestamp"])[sensor_columns].reindex(
+        raw_clean.index
+    )
+    changed = raw_clean.ne(raw_corrupted) & ~(raw_clean.isna() & raw_corrupted.isna())
+    evaluated = raw_clean.index.get_level_values("timestamp") > boundaries.validation_end
+    sensor_exposure = {c: int(changed.loc[evaluated, c].sum()) for c in sensor_columns}
     corrupted_frame = _causal_impute_by_building(
         corrupted_frame,
         clean_train,
         strategy=imputation_strategy,
     )
+    # Retain the exact permitted fitting/validation history for learned occupancy.
+    unchanged_history = corrupted_frame["timestamp"] <= boundaries.validation_end
+    corrupted_frame.loc[unchanged_history, sensor_columns] = merged.loc[
+        merged["timestamp"] <= boundaries.validation_end, sensor_columns
+    ].to_numpy()
     corrupted_frame = build_calendar_features(corrupted_frame)
     corrupted_energy_column = str(merged.attrs.get("energy_column", "energy_wh"))
     corrupted_occupancy_predictions = None
@@ -901,6 +1348,7 @@ def run_robustness_experiment(
             horizon_steps=horizon_steps,
             model_name=occupancy_model_name,
             lookback_steps=lookback_steps,
+            include_training_issues=False,
         )
     corrupted_table = make_issue_table(
         corrupted_frame,
@@ -910,10 +1358,21 @@ def run_robustness_experiment(
         predicted_occupancy=corrupted_occupancy_predictions,
         energy_column=corrupted_energy_column,
     )
-    target_end = pd.to_datetime(table.target_timestamps.iloc[:, -1], utc=True)
-    train_mask = target_end <= boundaries.train_end
-    clean_test_mask = (target_end > boundaries.validation_end) & (target_end <= boundaries.test_end)
+    train_mask, _, clean_test_mask = _partition_masks(table, boundaries)
+    _, _, corrupted_test_mask = _partition_masks(corrupted_table, boundaries)
+    clean_keys = pd.MultiIndex.from_arrays([table.building_ids, table.issue_timestamps])
+    corrupted_keys = pd.MultiIndex.from_arrays(
+        [corrupted_table.building_ids, corrupted_table.issue_timestamps]
+    )
+    shared = clean_keys[clean_test_mask].intersection(corrupted_keys[corrupted_test_mask])
+    clean_test_mask &= clean_keys.isin(shared)
+    corrupted_test_mask &= corrupted_keys.isin(shared)
+    if not clean_test_mask.any():
+        raise DataUnavailableError("Corruption removed every common test window")
     model, canonical_model_name = _model_for_name(model_name, random_seed)
+    if canonical_model_name in {"decode_lstm", "gru"}:
+        raise DataValidationError("Robustness currently supports tabular models only")
+    model = NormalizedForecaster(model, list(table.features), list(table.targets))
     model.fit(table.features.loc[train_mask].to_numpy(), table.targets.loc[train_mask].to_numpy())
     clean_prediction = model.predict(table.features.loc[clean_test_mask].to_numpy())
     clean_actual = table.targets.loc[clean_test_mask].to_numpy()
@@ -925,15 +1384,23 @@ def run_robustness_experiment(
         ).items()
     }
 
-    corrupted_end = pd.to_datetime(corrupted_table.target_timestamps.iloc[:, -1], utc=True)
-    corrupted_test_mask = (corrupted_end > boundaries.validation_end) & (
-        corrupted_end <= boundaries.test_end
-    )
     if not corrupted_test_mask.any():
         raise DataUnavailableError("Corruption removed every complete test window")
     corrupted_prediction = model.predict(
         corrupted_table.features.loc[corrupted_test_mask].to_numpy()
     )
+    clean_features = table.features.loc[clean_test_mask].to_numpy()
+    corrupted_features = corrupted_table.features.loc[corrupted_test_mask].to_numpy()
+    changed_features = ~np.isclose(clean_features, corrupted_features, equal_nan=True)
+    realized_exposure = {
+        "changed_test_sensor_cells": sensor_exposure,
+        "matched_test_issues": int(clean_test_mask.sum()),
+        "matched_test_targets": int(clean_test_mask.sum()) * horizon_steps,
+        "changed_model_feature_cells": int(changed_features.sum()),
+        "affected_test_issues": int(changed_features.any(axis=1).sum()),
+        "affected_test_issue_percent": float(changed_features.any(axis=1).mean() * 100),
+        "test_robustness_exposure": bool(changed_features.any()),
+    }
     corrupted_actual = corrupted_table.targets.loc[corrupted_test_mask].to_numpy()
     corrupted_metrics = {
         f"horizon_{index + 1}_{name}": value
@@ -958,22 +1425,38 @@ def run_robustness_experiment(
                 "model": canonical_model_name,
                 "robustness": corruption.to_dict(),
                 "imputation": imputation_strategy.value,
+                "features": feature_configuration.value,
+                "horizon": horizon_name,
+                "lookback": lookback_hours,
+                "version": dataset_version,
+                "seed": random_seed,
+                "measurement": energy_config.to_dict() if energy_config else {},
+                "protocol": "robustness-v2",
+                "boundaries": str(boundaries),
+                "analysis_period": analysis_period,
             }
         ),
         dataset_id=dataset_id,
         dataset_version=dataset_version,
         building_id=building_id,
         train_period=_period_dict(clean_train),
-        validation_period={
-            "start": pd.Timestamp(boundaries.train_end).isoformat(),
-            "end": pd.Timestamp(boundaries.validation_end).isoformat(),
-        },
-        test_period={
-            "start": pd.Timestamp(boundaries.validation_end).isoformat(),
-            "end": pd.Timestamp(boundaries.test_end).isoformat(),
-        },
+        validation_period=_period_dict(
+            merged.loc[
+                (merged["timestamp"] > boundaries.train_end)
+                & (merged["timestamp"] <= boundaries.validation_end)
+            ]
+        ),
+        test_period=_period_dict(
+            merged.loc[
+                (merged["timestamp"] > boundaries.validation_end)
+                & (merged["timestamp"] <= boundaries.test_end)
+            ]
+        ),
         model_name=f"robustness_{canonical_model_name}",
-        model_architecture={"family": "clean_model_scored_on_corruption"},
+        model_architecture={
+            "family": "clean_model_scored_on_corruption",
+            "normalization": model.scaler_metadata(),
+        },
         hyperparameters={"lookback_hours": lookback_hours, "horizon": horizon_name},
         feature_configuration=feature_configuration.value,
         input_window_steps=lookback_steps,
@@ -984,6 +1467,7 @@ def run_robustness_experiment(
             "imputation_strategy": imputation_strategy.value,
             "clean_test_rows": int(clean_test_mask.sum()),
             "corrupted_test_rows": int(corrupted_test_mask.sum()),
+            "realized_exposure": realized_exposure,
         },
         target_unit=str(merged.attrs.get("energy_target_unit", "Wh")),
         measurement_metadata={
@@ -991,12 +1475,58 @@ def run_robustness_experiment(
             "energy_measurement_config": merged.attrs.get("energy_measurement_config", {}),
             "energy_conversion_summary": merged.attrs.get("energy_conversion_summary", {}),
             "occupancy_model": occupancy_model_name,
+            "source_provenance": merged.attrs.get("source_provenance", {}),
+            "processed_interval_minutes": 10,
         },
         metrics=metrics,
         status="completed",
         data_is_demo=False,
     )
     manager = ExperimentManager(experiment_root)
+    _persist_forecasts(record, table, clean_test_mask, clean_prediction, experiment_root)
+    clean_path = Path(record.model_architecture["predictions_path"])
+    clean_path = clean_path.replace(clean_path.with_name(clean_path.stem + "-clean.csv"))
+    _persist_forecasts(
+        record, corrupted_table, corrupted_test_mask, corrupted_prediction, experiment_root
+    )
+    record.model_architecture["clean_predictions_path"] = str(clean_path)
+    import joblib
+
+    clean_identity = stable_hash(
+        {
+            "dataset": dataset_id,
+            "version": dataset_version,
+            "building": building_id,
+            "model": canonical_model_name,
+            "seed": random_seed,
+            "features": feature_configuration.value,
+            "horizon": horizon_name,
+            "lookback": lookback_hours,
+            "boundaries": str(boundaries),
+            "measurement": energy_config.to_dict() if energy_config else {},
+            "occupancy_model": occupancy_model_name,
+        }
+    )
+    checkpoint = (
+        Path(experiment_root).parent / "checkpoints" / f"robustness-clean-{clean_identity}.joblib"
+    )
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    if not checkpoint.exists():
+        temporary = checkpoint.with_suffix(f".{uuid4().hex}.tmp")
+        joblib.dump(
+            {
+                "model": model,
+                "feature_columns": list(table.features),
+                "reference_features": table.features.loc[clean_test_mask].head(1),
+                "explanation_features": table.features.loc[clean_test_mask].head(64),
+                "explanation_targets": table.targets.loc[clean_test_mask].head(64),
+            },
+            temporary,
+        )
+        joblib.load(temporary)
+        temporary.replace(checkpoint)
+    record.checkpoint_path = str(checkpoint)
+    record.model_architecture["clean_model_identity"] = clean_identity
     manager.save(record)
     return record.to_dict()
 
@@ -1016,9 +1546,24 @@ def run_transfer_experiment(
     energy_config: EnergyMeasurementConfig | None = None,
     occupancy_model_name: str = "seasonal_naive",
     experiment_root: str | Path = "artifacts/experiments",
+    analysis_period: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Run pooled zero-shot and simple few-shot refit evaluations."""
+    """One LOBO fold; every setting uses the identical strictly later test set.
 
+    Zero-shot excludes labelled target examples from model fitting; historical
+    target context is allowed at inference. Few-shot is a pooled refit with a
+    target adaptation window immediately before a fixed evaluation boundary.
+    """
+    if feature_configuration == FeatureConfiguration.ORACLE_OCCUPANCY:
+        raise DataValidationError("Oracle occupancy is not operational transfer")
+    if occupancy_model_name != "seasonal_naive" and feature_configuration in {
+        FeatureConfiguration.PREDICTED_OCCUPANCY,
+        FeatureConfiguration.HISTORICAL_OCCUPANCY,
+    }:
+        raise DataValidationError(
+            "Transfer occupancy currently supports parameter-free seasonal_naive only; learned occupancy must be fitted on source buildings within each fold"
+        )
+    started = time.perf_counter()
     table, merged, _, lookback_steps, horizon_steps = _prepare_issue_table(
         root=root,
         building_id=None,
@@ -1027,94 +1572,166 @@ def run_transfer_experiment(
         lookback_hours=lookback_hours,
         energy_config=energy_config,
         occupancy_model_name=occupancy_model_name,
+        analysis_period=analysis_period,
     )
-    target_end = pd.to_datetime(table.target_timestamps.iloc[:, -1], utc=True)
-    building_ids = table.building_ids.astype(str).to_numpy()
-    target_rows = building_ids == str(target_building)
-    target_frame = merged.loc[merged["building_id"].astype(str) == str(target_building)]
+    first = pd.to_datetime(table.target_timestamps.iloc[:, 0], utc=True)
+    last = pd.to_datetime(table.target_timestamps.iloc[:, -1], utc=True)
+    issue = pd.to_datetime(table.issue_timestamps, utc=True)
+    target_rows = table.building_ids.astype(str) == str(target_building)
+    target_frame = merged.loc[
+        merged["building_id"].astype(str) == str(target_building)
+    ].sort_values("timestamp")
     if target_frame.empty:
         raise DataUnavailableError(f"Target building not found: {target_building}")
-    target_cutoff = pd.Timestamp(target_frame["timestamp"].iloc[int(len(target_frame) * 0.85)])
-    source_train = (~target_rows) & (target_end <= target_cutoff)
-    zero_test = target_rows & (target_end > target_cutoff)
-    if not source_train.any() or not zero_test.any():
-        raise DataUnavailableError("Insufficient rows for leave-one-building-out evaluation")
-    model, canonical_model_name = _model_for_name(model_name, random_seed)
-    model.fit(
-        table.features.loc[source_train].to_numpy(), table.targets.loc[source_train].to_numpy()
-    )
-    zero_prediction = model.predict(table.features.loc[zero_test].to_numpy())
-    zero_actual = table.targets.loc[zero_test].to_numpy()
-    rows: list[dict[str, object]] = []
-    for index in range(horizon_steps):
+    cutoff = pd.Timestamp(target_frame["timestamp"].iloc[int(len(target_frame) * 0.85)])
+    source_train = (~target_rows) & (last <= cutoff)
+    evaluation = target_rows & (issue >= cutoff) & (first > cutoff)
+    if not source_train.any() or not evaluation.any():
+        raise DataUnavailableError("Insufficient temporally disjoint LOBO windows")
+    source_buildings = sorted(table.building_ids.loc[source_train].unique().tolist())
+
+    def fitted(mask):
+        base, name = _model_for_name(model_name, random_seed)
+        if name in {"decode_lstm", "gru"}:
+            raise DataValidationError(
+                "Transfer pooled refits currently support tabular models only"
+            )
+        model = NormalizedForecaster(base, list(table.features), list(table.targets))
+        model.fit(table.features.loc[mask].to_numpy(), table.targets.loc[mask].to_numpy())
+        return model, name
+
+    model, canonical_name = fitted(source_train)
+    actual = table.targets.loc[evaluation].to_numpy()
+    zero = model.predict(table.features.loc[evaluation].to_numpy())
+    rows = []
+    for h in range(horizon_steps):
         rows.append(
             {
-                "source_building": "pooled_six_buildings",
+                "source_building": "+".join(source_buildings),
+                "source_buildings": source_buildings,
                 "target_building": target_building,
                 "setting": "zero_shot",
                 "days": 0,
-                **evaluate_point(zero_actual[:, index], zero_prediction[:, index]),
+                "horizon_step": h + 1,
+                "evaluation_start": str(first.loc[evaluation].min()),
+                "evaluation_end": str(last.loc[evaluation].max()),
+                "source_training_end": str(last.loc[source_train].max()),
+                **evaluate_point(actual[:, h], zero[:, h]),
             }
         )
-    target_start = pd.Timestamp(target_frame["timestamp"].min())
-    adaptation_records: list[dict[str, object]] = []
+    skipped = []
     for days in adaptation_days:
-        adaptation_end = target_start + pd.Timedelta(days=days)
-        adaptation = target_rows & (target_end <= adaptation_end)
-        evaluation = target_rows & (target_end > adaptation_end)
-        if not adaptation.any() or not evaluation.any():
-            continue
-        adapted_model, _ = _model_for_name(model_name, random_seed)
-        adapted_model.fit(
-            pd.concat(
-                [table.features.loc[source_train], table.features.loc[adaptation]],
-                ignore_index=True,
-            ).to_numpy(),
-            pd.concat(
-                [table.targets.loc[source_train], table.targets.loc[adaptation]],
-                ignore_index=True,
-            ).to_numpy(),
-        )
-        prediction = adapted_model.predict(table.features.loc[evaluation].to_numpy())
-        actual = table.targets.loc[evaluation].to_numpy()
-        for index in range(horizon_steps):
-            adaptation_records.append(
+        if days <= 0:
+            raise DataValidationError("Adaptation days must be positive")
+        adaptation_start = cutoff - pd.Timedelta(days=days)
+        if target_frame["timestamp"].min() > adaptation_start:
+            skipped.append(
                 {
-                    "source_building": "pooled_six_buildings",
+                    "days": days,
+                    "reason": "insufficient target history before fixed evaluation start",
+                }
+            )
+            continue
+        history_start = issue - pd.Timedelta(minutes=(lookback_steps - 1) * 10)
+        adaptation = target_rows & (first >= adaptation_start) & (last <= cutoff)
+        if not adaptation.any():
+            skipped.append({"days": days, "reason": "no complete adaptation windows"})
+            continue
+        fit_started = time.perf_counter()
+        adapted, _ = fitted(source_train | adaptation)
+        duration = time.perf_counter() - fit_started
+        prediction = adapted.predict(table.features.loc[evaluation].to_numpy())
+        for h in range(horizon_steps):
+            metric = evaluate_point(actual[:, h], prediction[:, h])
+            zero_mae = rows[h]["mae"]
+            rows.append(
+                {
+                    "source_building": "+".join(source_buildings),
+                    "source_buildings": source_buildings,
                     "target_building": target_building,
                     "setting": "few_shot",
                     "days": days,
-                    **evaluate_point(actual[:, index], prediction[:, index]),
+                    "horizon_step": h + 1,
+                    "adaptation_start": str(adaptation_start),
+                    "adaptation_label_start": str(first.loc[adaptation].min()),
+                    "historical_context_start": str(history_start.loc[adaptation].min()),
+                    "label_budget_semantics": "Labelled target windows lie inside the day budget; earlier historical inference context is permitted",
+                    "adaptation_end": str(last.loc[adaptation].max()),
+                    "adaptation_duration_seconds": duration,
+                    "adaptation_windows": int(adaptation.sum()),
+                    "evaluation_start": str(first.loc[evaluation].min()),
+                    "evaluation_end": str(last.loc[evaluation].max()),
+                    "source_training_end": str(last.loc[source_train].max()),
+                    "mae_improvement_percent": None
+                    if not zero_mae
+                    else (zero_mae - metric["mae"]) / zero_mae * 100,
+                    **metric,
                 }
             )
-    rows.extend(adaptation_records)
-    matrix = transferability_matrix(rows, metric="mae")
+    identity = stable_hash(
+        {
+            "dataset": dataset_id,
+            "version": dataset_version,
+            "target": target_building,
+            "model": canonical_name,
+            "features": feature_configuration.value,
+            "seed": random_seed,
+            "horizon": horizon_name,
+            "lookback": lookback_hours,
+            "days": adaptation_days,
+            "measurement": energy_config.to_dict() if energy_config else {},
+            "cutoff": str(cutoff),
+            "protocol": "lobo-v2",
+            "analysis_period": analysis_period,
+        }
+    )
+    matrix = transferability_matrix(
+        [r for r in rows if r["setting"] == "zero_shot" and r["horizon_step"] == 1], metric="mae"
+    )
     record = ExperimentRecord(
-        experiment_id=stable_hash(
-            {
-                "dataset": dataset_id,
-                "target": target_building,
-                "model": canonical_model_name,
-                "transfer": True,
-            }
-        ),
+        experiment_id=identity,
         dataset_id=dataset_id,
         dataset_version=dataset_version,
         building_id=target_building,
-        train_period={
-            "start": str(merged["timestamp"].min()),
-            "end": str(merged["timestamp"].max()),
-        },
+        train_period={"end": str(last.loc[source_train].max())},
         validation_period={},
-        test_period={"target_building": target_building},
-        model_name=f"transfer_{canonical_model_name}",
+        test_period={
+            "start": str(first.loc[evaluation].min()),
+            "end": str(last.loc[evaluation].max()),
+        },
+        model_name=f"transfer_{canonical_name}",
         model_architecture={
             "family": "pooled_leave_one_building_out",
-            "zero_shot": True,
+            "transfer_suite_id": stable_hash(
+                {
+                    "dataset": dataset_id,
+                    "version": dataset_version,
+                    "model": canonical_name,
+                    "features": feature_configuration.value,
+                    "seed": random_seed,
+                    "horizon": horizon_name,
+                    "lookback": lookback_hours,
+                    "days": adaptation_days,
+                    "measurement": energy_config.to_dict() if energy_config else {},
+                    "protocol": "lobo-v2",
+                    "analysis_period": analysis_period,
+                }
+            ),
+            "fold_id": target_building,
+            "source_buildings": source_buildings,
+            "target_building": target_building,
+            "zero_shot_definition": "No labelled target examples in fitting; historical target inference context permitted",
+            "adaptation_method": "pooled source-plus-target refit",
             "transfer_rows": rows,
-            "transferability_matrix": matrix.to_dict() if not matrix.empty else {},
+            "skipped_adaptations": skipped,
+            "transferability_matrix": matrix.to_dict(),
+            "normalization": model.scaler_metadata(),
         },
-        hyperparameters={"lookback_hours": lookback_hours, "horizon": horizon_name},
+        hyperparameters={
+            "lookback_hours": lookback_hours,
+            "horizon": horizon_name,
+            "adaptation_days": list(adaptation_days),
+        },
         feature_configuration=feature_configuration.value,
         input_window_steps=lookback_steps,
         forecast_horizon_steps=horizon_steps,
@@ -1122,23 +1739,82 @@ def run_transfer_experiment(
         corruption_configuration={},
         target_unit=str(merged.attrs.get("energy_target_unit", "Wh")),
         measurement_metadata={
-            "energy_column": str(merged.attrs.get("energy_column", "energy_wh")),
-            "energy_measurement_config": merged.attrs.get("energy_measurement_config", {}),
-            "energy_conversion_summary": merged.attrs.get("energy_conversion_summary", {}),
-            "occupancy_model": occupancy_model_name,
+            "energy_measurement_config": energy_config.to_dict() if energy_config else {},
+            "processed_interval_minutes": 10,
+            "source_provenance": merged.attrs.get("source_provenance", {}),
         },
-        metrics={
-            "zero_shot_mae": next(
-                (float(row["mae"]) for row in rows if row["setting"] == "zero_shot"),
-                None,
-            ),
-        },
+        metrics={"zero_shot_mae": rows[0]["mae"], "zero_shot_rmse": rows[0]["rmse"]},
+        training_duration_seconds=time.perf_counter() - started,
         status="completed",
         data_is_demo=False,
     )
     manager = ExperimentManager(experiment_root)
-    output = record.to_dict()
-    output["transfer_rows"] = rows
-    output["transferability_matrix"] = matrix.to_dict() if not matrix.empty else {}
+    _persist_forecasts(record, table, evaluation, zero, experiment_root)
     manager.save(record)
-    return output
+    return {**record.to_dict(), "transfer_rows": rows, "transferability_matrix": matrix.to_dict()}
+
+
+def run_leave_one_building_out_suite(*, expected_buildings: int = 7, **kwargs) -> dict[str, Any]:
+    """Persist every completed fold independently; never invent missing folds."""
+    on_completed = kwargs.pop("on_completed", None)
+    sources = load_dataset_directory(kwargs["root"], energy_config=kwargs.get("energy_config"))
+    buildings = sorted(sources["energy"]["building_id"].astype(str).unique())
+    if len(buildings) != expected_buildings:
+        raise DataUnavailableError(
+            f"LOBO expected {expected_buildings} buildings, found {len(buildings)}: {buildings}"
+        )
+    manifest = {
+        "protocol": "leave_one_building_out",
+        "planned_folds": buildings,
+        "completed_folds": [],
+        "failures": [],
+        "transfer_rows": [],
+    }
+    destination = (
+        Path(kwargs.get("experiment_root", "artifacts/experiments")).parent
+        / "reports"
+        / "lobo-suite.json"
+    )
+    for target in buildings:
+        try:
+            result = run_transfer_experiment(target_building=target, **kwargs)
+            if result.get("status") != "completed":
+                raise DataValidationError("Fold did not complete")
+            if len(result["model_architecture"]["source_buildings"]) != expected_buildings - 1:
+                raise DataUnavailableError(
+                    "Fold lacks complete windows from every required source building"
+                )
+            manifest["suite_id"] = result["model_architecture"]["transfer_suite_id"]
+            manifest["transfer_rows"].extend(result["transfer_rows"])
+            if on_completed:
+                on_completed(result)
+            manifest["completed_folds"].append(
+                {
+                    "fold_id": target,
+                    "experiment_id": result["experiment_id"],
+                    "source_buildings": result["model_architecture"]["source_buildings"],
+                }
+            )
+        except Exception as exc:
+            manifest["failures"].append({"fold_id": target, "error": str(exc)})
+        from campus_forecast.utils import json_dump
+
+        json_dump(manifest, destination)
+    manifest["completed_count"] = len(manifest["completed_folds"])
+    manifest["transferability_matrix"] = (
+        transferability_matrix(
+            [
+                row
+                for row in manifest["transfer_rows"]
+                if row["setting"] == "zero_shot" and row["horizon_step"] == 1
+            ],
+            metric="mae",
+        ).to_dict()
+        if manifest["transfer_rows"]
+        else {}
+    )
+    manifest["status"] = "completed" if not manifest["failures"] else "partial_failure"
+    json_dump(manifest, destination)
+    if manifest.get("suite_id"):
+        json_dump(manifest, destination.with_name(f"lobo-suite-{manifest['suite_id']}.json"))
+    return manifest

@@ -19,6 +19,8 @@ data/processed/
 artifacts/checkpoints/
 artifacts/reports/
 artifacts/jobs/
+artifacts/predictions/
+artifacts/experiments/
 !data/raw/.gitkeep
 !data/raw/i_blend/
 !data/raw/i_blend/.gitkeep
@@ -29,3 +31,6 @@ artifacts/jobs/
 
 # TypeScript incremental build cache
 *.tsbuildinfo
+
+# Per-machine Python environments
+.venv-*/

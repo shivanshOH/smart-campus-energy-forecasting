@@ -168,16 +168,20 @@ def block_bootstrap_ci(
 ) -> dict[str, float | int | None]:
     """Bootstrap complete blocks (e.g. days) instead of ten-minute rows."""
 
-    y_true, y_pred = _paired_arrays(actual, predicted)
     if blocks is None:
-        block_array = np.arange(len(y_true))
-    else:
-        block_array = np.asarray(blocks).reshape(-1)
-        if len(block_array) != len(y_true):
-            raise ValueError("blocks must have the same length as actual")
+        raise ValueError("Time-series bootstrap requires explicit day/block identifiers")
+    y_true = np.asarray(actual, dtype=float).reshape(-1)
+    y_pred = np.asarray(predicted, dtype=float).reshape(-1)
+    block_array = np.asarray(blocks).reshape(-1)
+    if not (len(y_true) == len(y_pred) == len(block_array)):
+        raise ValueError("actual, predicted and blocks must have equal length")
+    mask = np.isfinite(y_true) & np.isfinite(y_pred) & pd.notna(block_array)
+    y_true, y_pred, block_array = y_true[mask], y_pred[mask], block_array[mask]
     unique_blocks = np.unique(block_array)
     if not len(unique_blocks):
         return {"estimate": None, "lower": None, "upper": None, "repetitions": 0}
+    if len(unique_blocks) < 2:
+        return {"estimate": statistic(y_true, y_pred), "lower": None, "upper": None, "repetitions": 0, "blocks": len(unique_blocks)}
     rng = np.random.default_rng(seed)
     values: list[float] = []
     for _ in range(repetitions):
@@ -204,4 +208,4 @@ def block_bootstrap_ci(
 
 def day_blocks(timestamps: object) -> np.ndarray:
     values = pd.to_datetime(timestamps, utc=True)
-    return values.strftime("%Y-%m-%d").to_numpy()
+    return pd.DatetimeIndex(values).strftime("%Y-%m-%d").to_numpy()
