@@ -1,5 +1,7 @@
 # Bounded 24-hour benchmark
 
+> **Historical report.** Some statuses below are out of date, including items marked blocked. See [current status](CURRENT_STATUS.md).
+
 ## Workload and commands
 
 The benchmark uses the verified I-BLEND release, Academic Building, seed 17, a 24-hour direct 144-step target and a 24-hour lookback. It uses the fixed 14-day smoke window rather than the full study. Set `OMP_NUM_THREADS=2`, `MKL_NUM_THREADS=2`, `OPENBLAS_NUM_THREADS=2` and `LOKY_MAX_CPU_COUNT=2` for bounded CPU usage. Use one command at a time with a fresh output directory.

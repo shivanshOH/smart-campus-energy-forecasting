@@ -1,5 +1,7 @@
 # Post-migration master checklist
 
+> **Historical report.** Some statuses below are out of date, including items marked blocked. See [current status](../CURRENT_STATUS.md).
+
 Statuses apply to evidence on the new laptop unless a row explicitly says historical. Prior reports remain references for the larger research program. P0 gates runnable development, P1 gates the next preflight, P2 gates the full study or optional capabilities.
 
 | ID | Priority | Status | Evidence | Dependency | Exact next action | Acceptance criteria |

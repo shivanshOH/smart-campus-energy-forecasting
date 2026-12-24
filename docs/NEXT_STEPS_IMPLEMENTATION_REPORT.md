@@ -1,5 +1,7 @@
 # Audit implementation and validation
 
+> **Historical report.** Some statuses below are out of date, including items marked blocked. See [current status](CURRENT_STATUS.md).
+
 ## Changes made
 
 - Added an explicit `transfer-occupancy` research CLI stage calling the existing seven-fold transfer service with configuration E and the parameter-free seasonal occupancy forecaster. This preserves the approved A transfer stage and separates the additional experiment and its run keys. Fold records retain their existing configuration-specific identities. The existing service performs pooled refits with 1/3/7/14/30 target label days.

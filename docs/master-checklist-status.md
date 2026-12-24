@@ -1,5 +1,7 @@
 # Master checklist status, 8 December 2026
 
+> **Historical report.** Some statuses below are out of date, including items marked blocked. See [current status](CURRENT_STATUS.md).
+
 The original four Figshare archives are acquired and verified. Seven buildings are audited. With explicit user authorization, NOAA airport observations for 2013–2017 supplement the released 2018 weather file. The current source fingerprint is `4b9a1a29f0c21ef6`. Original source files remain unchanged.
 
 The aligned real-data pilot completed nine tasks for acb over 1–14 September 2016, seed 17 and a ten-minute forecast horizon. There are no failed or blocked tasks in the final pilot. Every energy task uses the same chronological train, validation and test boundaries. Actual predictions, normalizers, checkpoints, database records and HTML reports are persisted.

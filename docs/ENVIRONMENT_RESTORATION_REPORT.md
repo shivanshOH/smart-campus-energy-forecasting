@@ -1,5 +1,7 @@
 # Environment restoration and backend validation
 
+> **Historical report.** Some statuses below are out of date, including items marked blocked. See [current status](CURRENT_STATUS.md).
+
 ## Environment and commands
 
 Windows CPython 3.12.10 meets the declared Python >=3.11 requirement. `pyproject.toml` declares the project, Hatchling >=1.25, and the dev and research extras. `requirements.txt` is an editable wrapper for the dev extra. No Python lock file was present. The existing audit reports and worktree edits were retained. A fresh `E:\major\.venv` was created.

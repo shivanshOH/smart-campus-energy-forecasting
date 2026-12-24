@@ -2,7 +2,7 @@
 
 
 
-Privacy-preserving occupancy-aware probabilistic multi-horizon energy forecasting with cross-building generalization.
+Privacy-aware, occupancy-aware probabilistic multi-horizon energy forecasting with cross-building generalization.
 
 
 
@@ -218,14 +218,30 @@ Run acquisition with `python -m campus_forecast.cli download` and `python -m cam
 
 
 
-The dashboard was tested against a live backend with persisted quantiles, SHAP, permutation importance, a calendar scenario and report generation. `CAMPUS_API_URL` can select a different local backend port when starting Vite. Final acceptance and remaining experiments are tracked in `docs/master-checklist-status.md`.
+The dashboard was tested against a live backend with persisted quantiles, SHAP, permutation importance, a calendar scenario and report generation. `CAMPUS_API_URL` can select a different local backend port when starting Vite. Final acceptance and remaining experiments are tracked in `docs/CURRENT_STATUS.md`.
 
 
 
 The completed pilot uses 1–14 September 2016 and has nine completed tasks with no blocked tasks or software failures. The user approved a shared 90-day full-study cohort and chose to retain the current unrestricted models for a larger computer. The complete seven-building, four-horizon, three-seed matrix remains pending that execution environment. The prepared protocol records its actual selected dates and retains existing model settings.
 
 
-## Larger-computer execution protocol
+## Two-stage occupancy study
+
+`docs/STUDY_PROTOCOL.md` fixes the design and selection rules. Run the stages in order:
+
+```bash
+python -m campus_forecast.study prepare      # matched training and validation rows
+python -m campus_forecast.study select       # fast models; add --models random_forest decode_lstm
+python -m campus_forecast.study freeze       # writes the selection once
+python -m campus_forecast.study rehearse     # every analysis, on validation data
+python -m campus_forecast.study check        # what still blocks the test stage
+python -m campus_forecast.study test         # refuses to run until check passes
+```
+
+Completed results are skipped, so an interrupted stage can be restarted safely.
+
+## Unrestricted full matrix
+
 
 The user approved a shared 90-day study and retained the existing unrestricted models. The availability-selected period is 25 July–22 October 2017. Prepare its manifest with `python -m campus_forecast.research --analysis-days 90 --plan-only`. On the execution machine, acquire the verified sources, complete its pilot, then run `python -m campus_forecast.research --analysis-days 90`. The full matrix has not been executed locally.
 

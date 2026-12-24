@@ -1,5 +1,7 @@
 # Execution hardware preflight
 
+> **Historical report.** Some statuses below are out of date, including items marked blocked. See [current status](CURRENT_STATUS.md).
+
 Measured on 22 December 2026 on the available Windows workstation.
 
 | Check | Observed | Status |

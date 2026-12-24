@@ -1,5 +1,7 @@
 # Academic Building transfer preflight
 
+> **Historical report.** Some statuses below are out of date, including items marked blocked. See [current status](CURRENT_STATUS.md).
+
 The bounded entry point calls the real `run_transfer_experiment` twice for target `acb`, seed 17, 10-minute horizon, 24-hour lookback and 1-day pooled adaptation, using linear regression for this bounded check. A is energy only and E uses daily seasonal-naïve occupancy predictions. The run expects source IDs `bh, db, gh, lb, lcb, srb`, writes A and E into separate directories and checks the source list. It inner-joins zero-shot predictions on exact issue/target/horizon/building keys and compares recorded Wh labels before calculating metrics. The configured period is 2–15 October 2017 IST, selected using energy-window availability within the approved study interval. The earlier 1–14 September 2016 candidate had zero eligible Boys Hostel source histories.
 
 ```powershell

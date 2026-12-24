@@ -1,5 +1,7 @@
 # Full study readiness
 
+> **Historical report.** Some statuses below are out of date, including items marked blocked. See [current status](CURRENT_STATUS.md).
+
 **Blocked.** The local sources pass archive and manifest checks. The saved pilot provides usable descriptive evidence. Current Python validation, matched primary cohorts, execution benchmarking and protocol isolation remain open. No full-study metrics were created.
 
 | Gate | Outcome |

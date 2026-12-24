@@ -1,5 +1,7 @@
 # Matched C/E/F occupancy smoke
 
+> **Historical report.** Some statuses below are out of date, including items marked blocked. See [current status](CURRENT_STATUS.md).
+
 The benchmark config uses Academic Building (`acb`), seed 17, direct Random Forest at one ten-minute step, 24-hour lookback, and the fixed bounded period 1–14 September 2016 IST from the earlier pilot period selection. It follows the same chronological 70/15/15 split and 100% valid-duration power labels in Wh. E uses daily seasonal-naïve predicted occupancy keyed by building, issue timestamp, target timestamp and horizon step. F uses observed future occupancy and is diagnostic. C, E and F share historical weather and calendar fields. The prediction route checks both the requested mode and feature configuration before queuing oracle inputs.
 
 ## Commands and limits

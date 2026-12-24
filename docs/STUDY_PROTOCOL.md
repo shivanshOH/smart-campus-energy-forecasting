@@ -32,6 +32,15 @@ Does occupancy information improve building electricity forecasts, and does it h
 - **Transfer:** leave one building out, zero-shot and 1, 3, 7, 14 and 30 days of target labels, always compared with a model trained only on those same target days.
 - Null and negative results are reported in the same way as positive ones.
 
+## Supporting studies
+
+Added 25 December 2026, still before any score was viewed. All use the frozen choices and are rehearsed on validation data before the test period is opened.
+
+- **Uncertainty:** LightGBM P10/P50/P90 for C and the chosen estimator, predicting the change from the latest reading. The 80% interval is conformally calibrated on the validation period for test scoring, and on the last fifth of training for the rehearsal. Report coverage, width and Winkler score before and after calibration.
+- **Robustness:** the chosen model is trained on clean data and scored on damaged weather, occupancy or both. Cases are 5, 10, 20 and 30% missing readings, 6 and 24 hour outages, and occupancy noise with standard deviation 5. A lost reading is replaced by the last one received. Results average three random draws.
+- **Explanation:** error increase when a whole input group is shuffled between rows. This describes the model, not cause and effect.
+- **Alerts:** three or more consecutive readings on the same side of the calibrated 10-minute interval. The data has no labelled faults, so only alert counts can be reported, not accuracy.
+
 ## Known limits
 
 - With seven buildings the smallest possible two-sided p-value is 0.016, which becomes 0.0625 after Holm correction over four horizons. Corrected significance at 0.05 is therefore not reachable. Effect sizes and consistency matter more than p-values.

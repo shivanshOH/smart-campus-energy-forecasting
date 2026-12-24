@@ -1,8 +1,8 @@
 """Two-stage occupancy study: choose on validation data, then test once.
 
-Stage order: ``prepare`` -> ``select`` / ``transfer`` -> ``summarize`` ->
-``freeze`` -> ``test``. Only ``test`` ever constructs test rows, and it refuses to run
-without a frozen selection. Every feature set is scored on identical issue times,
+Stage order: ``prepare`` -> ``select`` -> ``freeze`` -> ``rehearse`` -> ``check`` ->
+``test``. Only ``test`` ever constructs test rows. It refuses to run until the selection is
+frozen and every analysis has been rehearsed on validation data. Every feature set is scored on identical issue times,
 so a difference between two sets can only come from their features or the model.
 
 Each horizon is scored at its end point (10 minutes, 1, 6 and 24 hours ahead).
@@ -481,11 +481,21 @@ def sign_flip_p(differences) -> float:
     return float((np.abs((signs * d).mean(axis=1)) >= abs(d.mean()) - 1e-12).mean())
 
 
-def compare_sets(root: Path, stage: str, model: str, baseline: str, candidate: str,
-                 seeds=(SEEDS[0],)) -> pd.DataFrame:  # fmt: skip
+def holm(p_values) -> list[float]:
+    """Holm-adjusted p-values, in the original order."""
+    order = np.argsort(p_values)
+    adjusted, running = np.empty(len(order)), 0.0
+    for rank, index in enumerate(order):
+        running = max(running, min(1.0, (len(order) - rank) * p_values[index]))
+        adjusted[index] = running
+    return adjusted.tolist()
+
+
+def compare_sets(root: Path, stage: str, horizon: str, model: str, baseline: str,
+                 candidate: str, seeds=(SEEDS[0],)) -> pd.DataFrame:  # fmt: skip
     """Paired MAE change of candidate against baseline; negative favours candidate."""
     rows = []
-    for horizon, building in product(HORIZON_STEPS, BUILDINGS):
+    for building in BUILDINGS:
         predictions, target, issue = {}, None, None
         for name in (baseline, candidate):
             draws = []
@@ -515,6 +525,134 @@ def compare_sets(root: Path, stage: str, model: str, baseline: str, candidate: s
     return pd.DataFrame(rows)
 
 
+def relative_scores(scores: pd.DataFrame) -> pd.DataFrame:
+    """Divide each MAE by that building's better naive baseline."""
+    naive = scores[scores.model.isin(NAIVE_MODELS)]
+    best = naive.groupby(["building", "horizon"]).mae.min().rename("naive_mae")
+    learned = scores[~scores.model.isin(NAIVE_MODELS)].join(best, on=["building", "horizon"])
+    return learned.assign(mae_ratio=learned.mae / learned.naive_mae)
+
+
+def choose(scores: pd.DataFrame) -> dict:
+    """Apply the selection rules in docs/STUDY_PROTOCOL.md to validation scores."""
+    if set(scores.split) != {"validation"}:
+        raise DataValidationError("Selection may use validation scores only")
+    ratios = relative_scores(scores)
+    ratios = ratios[ratios.seed == SEEDS[0]]
+    expected = set(product(BUILDINGS, HORIZON_STEPS, LEARNED_MODELS, ("C",))) | set(
+        product(BUILDINGS, HORIZON_STEPS, FAST_MODELS, ("E1", "E2"))
+    )
+    present = set(
+        ratios[["building", "horizon", "model", "features"]].itertuples(index=False, name=None)
+    )
+    if expected - present:
+        raise DataUnavailableError(f"{len(expected - present)} validation results are missing")
+    average = ratios.groupby(["horizon", "model", "features"]).mae_ratio.mean()
+    chosen = {}
+    for horizon in HORIZON_STEPS:
+        candidates = {m: float(average[horizon, m, "C"]) for m in LEARNED_MODELS}
+        model = min(candidates, key=candidates.get)
+        estimators = {e: float(average[horizon, model, e]) for e in ("E2", "E1")}
+        chosen[horizon] = {
+            "model": model,
+            "estimator": min(estimators, key=estimators.get),
+            "model_ratios_on_C": candidates,
+            "estimator_ratios": estimators,
+        }
+    return chosen
+
+
+def summarize_stage(root: Path, stage: str) -> dict:
+    scores = collect(root / stage)
+    ratios = relative_scores(scores)
+    summary = {
+        "stage": stage,
+        "mean_mae_ratio_to_best_naive": {
+            f"{h}/{m}/{f}": float(v)
+            for (h, m, f), v in ratios.groupby(["horizon", "model", "features"])
+            .mae_ratio.mean()
+            .items()
+        },
+        "comparisons": [],
+    }
+    for (horizon, model), group in ratios.groupby(["horizon", "model"]):
+        seeds = tuple(sorted(int(seed) for seed in group.seed.unique()))
+        available = group.groupby("features").size()
+        complete = set(available[available == len(BUILDINGS) * len(seeds)].index)
+        if "C" not in complete:
+            continue
+        for candidate in sorted(complete - {"C"}):
+            table = compare_sets(root, stage, horizon, model, "C", candidate, seeds)
+            change = table.change_percent
+            summary["comparisons"].append(
+                {
+                    "horizon": horizon, "model": model, "baseline": "C",
+                    "candidate": candidate, "mean_change_percent": float(change.mean()),
+                    "buildings_improved": int((change < 0).sum()),
+                    "buildings": len(table), "sign_flip_p": sign_flip_p(change),
+                    "per_building": table[
+                        ["building", "baseline_mae", "change_percent", "paired"]
+                    ].to_dict("records"),
+                }
+            )  # fmt: skip
+    return summary
+
+
+def write_summary(root: Path, stage: str, destination: Path) -> dict:
+    destination.mkdir(parents=True, exist_ok=True)
+    scores = collect(root / stage)
+    scores.sort_values(["horizon", "building", "model", "features", "seed"]).to_csv(
+        destination / f"{stage}-scores.csv", index=False
+    )
+    summary = summarize_stage(root, stage)
+    if (root / "selection.json").exists():
+        chosen = read_selection(root)["per_horizon"]
+        primary = [
+            row
+            for horizon in HORIZON_STEPS
+            for row in summary["comparisons"]
+            if (row["horizon"], row["model"], row["candidate"])
+            == (horizon, chosen[horizon]["model"], chosen[horizon]["estimator"])
+        ]
+        for row, adjusted in zip(primary, holm([r["sign_flip_p"] for r in primary]), strict=True):
+            row["holm_p"] = adjusted
+        summary["primary"] = primary
+    for study in ("quantiles", "robustness", "importance"):
+        if (root / f"{study}-{stage}").exists():
+            summary[study] = collect(root / f"{study}-{stage}").to_dict("records")
+    json_dump(summary, destination / f"{stage}-summary.json")
+    transfer = root / f"transfer-{stage}"
+    if transfer.exists():
+        rows = [
+            {**{k: r[k] for k in ("building", "horizon", "features", "days", "adaptation_rows")},
+             "setting": setting, **metrics}
+            for r in collect(transfer).to_dict("records")
+            for setting, metrics in r["scores"].items()
+        ]  # fmt: skip
+        pd.DataFrame(rows).to_csv(destination / f"transfer-{stage}-scores.csv", index=False)
+    return summary
+
+
+def freeze(root: Path, destination: Path) -> dict:
+    path = root / "selection.json"
+    if path.exists():
+        raise DataValidationError("The selection is already frozen; it cannot be changed")
+    chosen = choose(collect(root / "validation"))
+    estimators = sorted({row["estimator"] for row in chosen.values()})
+    selection = {
+        "status": "frozen",
+        "frozen_at": pd.Timestamp.now(tz="UTC").isoformat(),
+        "rules": "docs/STUDY_PROTOCOL.md",
+        "per_horizon": chosen,
+        "models": sorted({row["model"] for row in chosen.values()}),
+        "feature_sets": ["A", "B", "C", "D", *estimators, "F"],
+        "transfer_feature_sets": ["C", *estimators],
+    }
+    json_dump(selection, path)
+    json_dump(selection, destination / "selection.json")
+    return selection
+
+
 def study_identity(data_root: str) -> dict:
     provenance = source_provenance(data_root, discover_files(data_root))
     if not provenance["verified_official_i_blend"]:
@@ -531,13 +669,97 @@ def study_identity(data_root: str) -> dict:
     return {**design, "study_id": stable_hash(design)}
 
 
-def require_frozen_selection(root: Path) -> dict:
+def read_selection(root: Path) -> dict:
     path = root / "selection.json"
     if not path.exists():
         raise DataValidationError("Test data stay locked until the selection is frozen")
     selection = json.loads(path.read_text(encoding="utf-8"))
     if selection.get("status") != "frozen":
         raise DataValidationError("Test data stay locked until the selection is frozen")
+    return selection
+
+
+def final_calls(root: str, selection: dict, split: str, threads: int) -> list[tuple]:
+    """Every scoring task; identical for the rehearsal and the test period."""
+    from campus_forecast import study_extras as extras
+
+    chosen = selection["per_horizon"]
+    cells = list(product(HORIZON_STEPS, BUILDINGS))
+    seeds = SEEDS if split == "test" else SEEDS[:1]
+    return [
+        ("Forecasts", run_group, [
+            (root, b, h, (*NAIVE_MODELS, chosen[h]["model"]),
+             ("A", "B", "C", "D", chosen[h]["estimator"], "F"), seeds, split, threads)
+            for h, b in cells
+        ]),
+        ("All models on C", run_group, [
+            (root, b, h, LEARNED_MODELS, ("C",), seeds, split, threads) for h, b in cells
+        ]),
+        ("Unseen buildings", run_transfer_group, [
+            (root, b, h, ("C", chosen[h]["estimator"]), split, threads) for h, b in cells
+        ]),
+        ("Uncertainty", extras.run_quantiles, [
+            (root, b, h, ("C", chosen[h]["estimator"]), split, threads) for h, b in cells
+        ]),
+        ("Robustness", extras.run_robustness, [
+            (root, b, h, chosen[h]["model"], chosen[h]["estimator"], split, threads)
+            for h, b in cells
+        ]),
+        ("Explanation", extras.run_importance, [
+            (root, b, h, chosen[h]["model"], chosen[h]["estimator"], split, threads)
+            for h, b in cells
+        ]),
+    ]  # fmt: skip
+
+
+def expected_results(selection: dict, split: str) -> dict[str, set[str]]:
+    """File names that must exist for a stage to count as complete."""
+    folders: dict[str, set[str]] = {
+        name: set()
+        for name in (split, f"transfer-{split}", f"quantiles-{split}", f"robustness-{split}",
+                     f"importance-{split}")
+    }  # fmt: skip
+    for horizon, building in product(HORIZON_STEPS, BUILDINGS):
+        model = selection["per_horizon"][horizon]["model"]
+        estimator = selection["per_horizon"][horizon]["estimator"]
+        cell = f"{building}-{horizon}"
+        seeds = SEEDS if split == "test" else SEEDS[:1]
+        wanted = {(model, f) for f in ("A", "B", "C", "D", estimator, "F")}
+        wanted |= {(m, "C") for m in LEARNED_MODELS}
+        for m, f in wanted:
+            for seed in seeds if m in SEEDED_MODELS else SEEDS[:1]:
+                folders[split].add(f"{cell}-{m}-{f}-{seed}")
+        folders[split] |= {f"{cell}-{m}-none-{SEEDS[0]}" for m in NAIVE_MODELS}
+        for name in ("C", estimator):
+            folders[f"transfer-{split}"] |= {
+                f"{cell}-{name}-{days}" for days in (0, *ADAPTATION_DAYS)
+            }
+            folders[f"quantiles-{split}"].add(f"{cell}-{name}")
+        folders[f"robustness-{split}"].add(f"{cell}-{model}-{estimator}")
+        folders[f"importance-{split}"].add(f"{cell}-{model}-{estimator}")
+    return folders
+
+
+def check_readiness(root: Path) -> dict:
+    """Everything that must hold before the test period may be opened."""
+    selection = read_selection(root)
+    missing = {
+        folder: len(names - {p.stem for p in (root / folder).glob("*.json")})
+        for folder, names in expected_results(selection, "validation").items()
+    }
+    problems = [f"{count} results missing in {f}" for f, count in missing.items() if count]
+    current = choose(collect(root / "validation"))
+    for horizon, frozen in selection["per_horizon"].items():
+        if any(current[horizon][k] != frozen[k] for k in ("model", "estimator")):
+            problems.append(f"The frozen choice for {horizon} no longer follows from the scores")
+    return {"ready": not problems, "problems": problems}
+
+
+def require_ready(root: Path) -> dict:
+    selection = read_selection(root)
+    report = check_readiness(root)
+    if not report["ready"]:
+        raise DataValidationError(f"Test data stay locked: {'; '.join(report['problems'])}")
     return selection
 
 
@@ -564,9 +786,10 @@ def run_parallel(function, calls: list[tuple], workers: int) -> None:
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("stage", choices=["prepare", "select", "transfer", "test"])
+    parser.add_argument("stage", choices=["prepare", "select", "freeze", "rehearse", "check", "test"])
     parser.add_argument("--data-root", default="data/raw/i_blend")
     parser.add_argument("--output", default="artifacts/study")
+    parser.add_argument("--evidence", default="docs/evidence/study")
     parser.add_argument("--models", nargs="+", choices=LEARNED_MODELS, default=list(FAST_MODELS))
     parser.add_argument("--features", nargs="+", choices=FEATURE_SETS, default=list(FEATURE_SETS))
     parser.add_argument("--horizons", nargs="+", choices=HORIZON_STEPS, default=list(HORIZON_STEPS))
@@ -579,8 +802,16 @@ def main(argv=None) -> None:
     json_dump(identity, root / "design.json")
     print(f"Study {identity['study_id']} -> {root}", flush=True)
     location, horizons = str(root), args.horizons
+    evidence = Path(args.evidence)
+    if args.stage == "freeze":
+        print(json.dumps(freeze(root, evidence)["per_horizon"], indent=2))
+        return
+    if args.stage == "check":
+        print(json.dumps(check_readiness(root), indent=2))
+        return
+    selection = None
     if args.stage == "test":
-        selection = require_frozen_selection(root)
+        selection = require_ready(root)
         print(f"Selection frozen at {selection['frozen_at']}", flush=True)
     splits = ("test",) if args.stage == "test" else ("train", "validation")
     if args.stage in {"prepare", "test"}:
@@ -589,29 +820,22 @@ def main(argv=None) -> None:
             [(b, args.data_root, location, splits) for b in BUILDINGS],
             args.workers,
         )
-    if args.stage in {"select", "test"}:
-        models = args.models if args.stage == "select" else selection["models"]
-        sets = args.features if args.stage == "select" else selection["feature_sets"]
-        seeds = args.seeds if args.stage == "select" else SEEDS
+    if args.stage == "select":
         run_parallel(
             run_group,
             [
-                (location, b, h, (*NAIVE_MODELS, *models), tuple(sets), tuple(seeds),
-                 splits[-1], args.threads)
+                (location, b, h, (*NAIVE_MODELS, *args.models), tuple(args.features),
+                 tuple(args.seeds), "validation", args.threads)
                 for h, b in product(horizons, BUILDINGS)
             ],
             args.workers,
         )  # fmt: skip
-    if args.stage in {"transfer", "test"}:
-        sets = args.features if args.stage == "transfer" else selection["transfer_feature_sets"]
-        run_parallel(
-            run_transfer_group,
-            [
-                (location, b, h, tuple(sets), splits[-1], args.threads)
-                for h, b in product(horizons, BUILDINGS)
-            ],
-            args.workers,
-        )
+    if args.stage in {"rehearse", "test"}:
+        selection = selection or read_selection(root)
+        for title, function, calls in final_calls(location, selection, splits[-1], args.threads):
+            print(f"== {title}", flush=True)
+            run_parallel(function, calls, args.workers)
+        write_summary(root, splits[-1], evidence)
 
 
 if __name__ == "__main__":

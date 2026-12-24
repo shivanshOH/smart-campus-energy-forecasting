@@ -1,5 +1,7 @@
 # Campus energy forecasting workspace audit
 
+> **Historical report.** Some statuses below are out of date, including items marked blocked. See [current status](CURRENT_STATUS.md).
+
 **22 December 2026. Full research execution is blocked at preflight.** Audited `E:\major`, including the active dirty working tree, local sources, documentation, saved real-data results, model artifacts and SQLite. No matrix job ran. Existing edits, raw files, experiment records and the live database were preserved.
 
 ## Module and application flow

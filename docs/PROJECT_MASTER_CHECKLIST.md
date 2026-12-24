@@ -1,5 +1,7 @@
 # Project master checklist
 
+> **Historical report.** Some statuses below are out of date, including items marked blocked. See [current status](CURRENT_STATUS.md).
+
 22 December 2026. This is the current acceptance checklist. `master-checklist-status.md` remains the dated historical snapshot. Effort categories are Small, Medium and Large. Research execution tasks depend on preflight and may require the larger host.
 
 | ID | Task | Status | Evidence | Depends on | Priority | Effort | Exact next action | Acceptance criteria |
