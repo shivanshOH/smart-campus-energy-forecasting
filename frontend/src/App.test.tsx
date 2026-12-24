@@ -134,6 +134,7 @@ describe("dashboard interactions", () => {
     expect(await screen.findByText(/these are not final/)).toBeTruthy();
     expect(screen.getByText("2 of 7")).toBeTruthy();
     expect(screen.getByText("-10.0%")).toBeTruthy();
+    expect(screen.getByText("+1.3%")).toBeTruthy();
     expect(screen.getByText("higher than expected")).toBeTruthy();
   });
 });

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api, type Study } from "./api";
 
 const horizons = ["10m", "1h", "6h", "24h"];
+const signed = (value: number) => `${value > 0 ? "+" : ""}${value.toFixed(1)}%`;
 
 /** Read-only view of the saved study. Missing stages stay visibly missing. */
 export function StudyPage() {
@@ -42,8 +43,8 @@ export function StudyPage() {
                 <tr key={horizon}>
                   <td>{horizon}</td>
                   <td>{choice.model}</td>
-                  <td>{ratio === undefined ? "—" : `${((ratio - 1) * 100).toFixed(1)}%`}</td>
-                  <td>{row ? `${row.mean_change_percent.toFixed(1)}%` : "—"}</td>
+                  <td>{ratio === undefined ? "—" : signed((ratio - 1) * 100)}</td>
+                  <td>{row ? signed(row.mean_change_percent) : "—"}</td>
                   <td>{row ? `${row.buildings_improved} of ${row.buildings}` : "—"}</td>
                   <td>{row?.holm_p === undefined ? "—" : row.holm_p.toFixed(3)}</td>
                 </tr>
@@ -51,7 +52,8 @@ export function StudyPage() {
             })}
           </tbody>
         </table>
-        <p>Negative percentages mean lower error.</p>
+        <p>Negative percentages mean lower error; positive mean higher error.</p>
+        {study.test && <p>The occupancy changes are not statistically significant. Nine of the 14 test days fell in the October break, when buildings used less energy than the models expected.</p>}
       </div>
       <h2>Unusual consumption alerts</h2>
       <div className="panel">

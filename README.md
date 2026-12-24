@@ -240,6 +240,8 @@ python -m campus_forecast.study test         # refuses to run until check passes
 
 Completed results are skipped, so an interrupted stage can be restarted safely.
 
+The test stage was run once on 25 December 2026. See `docs/STUDY_RESULTS.md` for the findings and `docs/CURRENT_STATUS.md` for what remains.
+
 ## Unrestricted full matrix
 
 
