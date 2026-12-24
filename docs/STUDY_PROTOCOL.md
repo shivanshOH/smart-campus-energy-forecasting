@@ -49,6 +49,10 @@ The first transfer rehearsal was discarded. Each row was scaled by its previous-
 
 Because the lecture building's many zero readings make its percentages fragile, the primary comparison is also reported without it as a sensitivity check.
 
+## Restart after the clock correction, before testing
+
+The rehearsal exposed a 4.5 hour fault in the 2017 energy timestamps (see `ENERGY_CLOCK_CORRECTION.md`). Validation, selection and rehearsal were repeated from the start on corrected data with the same rules, including the weather-free comparison. The earlier selection is void.
+
 ## Known limits
 
 - With seven buildings the smallest possible two-sided p-value is 0.016, which becomes 0.0625 after Holm correction over four horizons. Corrected significance at 0.05 is therefore not reachable. Effect sizes and consistency matter more than p-values.

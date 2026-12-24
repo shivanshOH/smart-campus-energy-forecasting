@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from campus_forecast.data.clock import correct_power_clock
 from campus_forecast.data.units import convert_energy_measurements
 from campus_forecast.exceptions import DataValidationError
 from campus_forecast.schema import EnergyMeasurementConfig
@@ -35,7 +36,7 @@ def read_official_building_power(path: Path, building_id: str | None = None):
         k: v for k, v in OFFICIAL_POWER_COLUMNS.items() if building_id is None or k == building_id
     }
     columns = {"timestamp", *(c for values in selected.values() for c in values)}
-    raw = pd.read_csv(path, usecols=lambda c: c in columns)
+    raw = correct_power_clock(pd.read_csv(path, usecols=lambda c: c in columns))
     for building, feeds in selected.items():
         frame = pd.DataFrame(
             {

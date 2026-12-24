@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from campus_forecast.data.clock import CLOCK_PROTOCOL
 from campus_forecast.data.loader import discover_files
 from campus_forecast.data.provenance import source_provenance
 from campus_forecast.evaluation.metrics import evaluate_point
@@ -678,6 +679,7 @@ def study_identity(data_root: str) -> dict:
         "horizons": HORIZON_STEPS,
         "feature_sets": {k: list(map(str, v)) for k, v in FEATURE_SETS.items()},
         "protocol": "matched-endpoint-v1",
+        "clock": CLOCK_PROTOCOL,
     }
     return {**design, "study_id": stable_hash(design)}
 

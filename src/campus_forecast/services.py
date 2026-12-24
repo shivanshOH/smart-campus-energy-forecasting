@@ -11,6 +11,7 @@ from uuid import uuid4
 import numpy as np
 import pandas as pd
 
+from campus_forecast.data.clock import CLOCK_PROTOCOL
 from campus_forecast.data.loader import (
     IBlendLoader,
     discover_files,
@@ -123,6 +124,7 @@ def load_dataset_directory(
                             "measurement": energy_config.to_dict(),
                             "building": building,
                             "grid_protocol": "duration-v1",
+                            "clock": CLOCK_PROTOCOL,
                         }
                     )
                     cache = Path("data/processed/i_blend") / f"{cache_id}.csv"
@@ -814,7 +816,7 @@ def run_training_experiment(
             "occupancy_model": occupancy_model_name,
             "boundaries": str(boundaries),
             "source_fingerprint": merged.attrs.get("source_provenance", {}).get("fingerprint"),
-            "protocol": "coverage-oof-normalized-v2",
+            "protocol": f"coverage-oof-normalized-v2+{CLOCK_PROTOCOL}",
             **_occupancy_identity(feature_configuration, occupancy_model_name, random_seed),
         }
     )
@@ -1148,7 +1150,7 @@ def run_probabilistic_experiment(
                 "lookback": lookback_hours,
                 "measurement": energy_config.to_dict() if energy_config else {},
                 "source_fingerprint": merged.attrs.get("source_provenance", {}).get("fingerprint"),
-                "protocol": "quantile-raw-calibrated-v3",
+                "protocol": f"quantile-raw-calibrated-v3+{CLOCK_PROTOCOL}",
                 "backend": model.backend,
                 "occupancy_model": occupancy_model_name,
                 **_occupancy_identity(feature_configuration, occupancy_model_name, random_seed),
@@ -1454,7 +1456,7 @@ def run_robustness_experiment(
                 "version": dataset_version,
                 "seed": random_seed,
                 "measurement": energy_config.to_dict() if energy_config else {},
-                "protocol": "robustness-v3",
+                "protocol": f"robustness-v3+{CLOCK_PROTOCOL}",
                 "occupancy_model": occupancy_model_name,
                 **_occupancy_identity(feature_configuration, occupancy_model_name, random_seed),
                 "boundaries": str(boundaries),
@@ -1708,7 +1710,7 @@ def run_transfer_experiment(
             "days": adaptation_days,
             "measurement": energy_config.to_dict() if energy_config else {},
             "cutoff": str(cutoff),
-            "protocol": "lobo-v2",
+            "protocol": f"lobo-v2+{CLOCK_PROTOCOL}",
             "analysis_period": analysis_period,
         }
     )
@@ -1740,7 +1742,7 @@ def run_transfer_experiment(
                     "lookback": lookback_hours,
                     "days": adaptation_days,
                     "measurement": energy_config.to_dict() if energy_config else {},
-                    "protocol": "lobo-v2",
+                    "protocol": f"lobo-v2+{CLOCK_PROTOCOL}",
                     "analysis_period": analysis_period,
                 }
             ),
