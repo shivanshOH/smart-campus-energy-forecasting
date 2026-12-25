@@ -560,3 +560,27 @@ def test_linear_steps_fitted_together_match_separate_fits() -> None:
     model = sklearn_model_suite(random_state=0)["linear_regression"].fit(x, y)
     separate = [LinearRegression().fit(x, y[:, step]).predict(x) for step in range(4)]
     np.testing.assert_allclose(model.predict(x), np.column_stack(separate))
+
+
+def test_day_ahead_quantile_run_is_refused() -> None:
+    body = {"building_id": "acb", "horizon": "24h", "energy_measurement": MEASUREMENT}
+    response = TestClient(app).post("/api/experiments/probabilistic", json=body)
+    assert response.status_code == 422
+    assert "432 models" in response.json()["detail"]
+
+
+def test_experiment_list_leaves_out_details_but_keeps_what_pages_use() -> None:
+    from campus_forecast.api.main import _list_metadata
+
+    saved = {
+        "target_unit": "Wh",
+        "measurement_metadata": {"source_provenance": {"files": []}, "occupancy_model": "tree"},
+        "model_architecture": {"feature_columns": ["a"], "forecast_preview": [1]},
+    }
+    assert _list_metadata(saved) == {
+        "target_unit": "Wh",
+        "measurement_metadata": {"occupancy_model": "tree"},
+        "model_architecture": {"forecast_preview": [1]},
+    }
+    assert "source_provenance" in saved["measurement_metadata"]
+    assert _list_metadata(None) == {}

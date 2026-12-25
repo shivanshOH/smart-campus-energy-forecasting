@@ -4,12 +4,12 @@ This project is **privacy-aware**. It does not claim formal privacy preservation
 
 ## What is used
 
-- Occupancy is a head count per building every 10 minutes, from the published I-BLEND dataset. The input files contain a timestamp and a count, with no names, device identifiers or movement records.
+- Occupancy is an estimate of the people in each building every 10 minutes, from the published I-BLEND dataset. It was derived from aggregated Wi-Fi records, so it is not an exact head count: a person without a connected device is missed and one with several may be counted more than once. The input files contain a timestamp and a count, with no names, device identifiers or movement records.
 - Forecasting uses one total per building. Nothing in the project tries to identify or follow a person.
 
 ## Remaining risk
 
-Counts of 1 to 4 people make up about 50% of readings in the facilities building, 46% in the lecture building and 16% in the library. Combined with outside knowledge, such as who has keys, a small count could suggest that a particular person was present. Building totals alone do not remove this risk.
+Estimated counts of 1 to 4 people make up about 50% of readings in the facilities building, 46% in the lecture building and 16% in the library. Combined with outside knowledge, such as who has keys, a small count could suggest that a particular person was present. Building totals alone do not remove this risk.
 
 ## Rules
 

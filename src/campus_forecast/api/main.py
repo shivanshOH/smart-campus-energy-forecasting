@@ -134,6 +134,9 @@ def _require_energy_measurement(request: Any) -> None:
 EXPLORATION_PERIOD = ("2016-08-01T00:00:00+05:30", "2016-09-30T23:50:00+05:30")
 
 
+QUANTILE_MODELS = {"quantile", "quantile_direct", "lightgbm_quantile"}
+
+
 def _run_scope(dataset_id: str) -> dict[str, Any]:
     return {
         "experiment_root": settings.artifact_root / "experiments",
@@ -141,8 +144,16 @@ def _run_scope(dataset_id: str) -> dict[str, Any]:
     }
 
 
-def _reject_oversized_forest(model_name: str, horizon: str) -> None:
-    """A full forest per step takes gigabytes at 36 or 144 steps."""
+def _reject_oversized_run(model_name: str, horizon: str) -> None:
+    """Stop runs that would exhaust memory or block the one-at-a-time queue."""
+    if model_name.lower() in QUANTILE_MODELS and horizon == "24h":
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "A 24-hour quantile forecast trains 432 models and would block other runs. "
+                "Choose a shorter forecast."
+            ),
+        )
     if model_name.lower() in {"random_forest", "forest", "rf"} and horizon in {"6h", "24h"}:
         raise HTTPException(
             status_code=422,
@@ -271,7 +282,7 @@ def building_summary(building_id: str = ApiPath(min_length=1, max_length=128)) -
 
 
 def _training_task(request: TrainRequest, dataset: DatasetRow) -> dict[str, Any]:
-    if request.model_name.lower() in {"quantile", "quantile_direct", "lightgbm_quantile"}:
+    if request.model_name.lower() in QUANTILE_MODELS:
         return run_probabilistic_experiment(
             **_run_scope(dataset.dataset_id),
             root=dataset.root_path,
@@ -302,7 +313,7 @@ def _training_task(request: TrainRequest, dataset: DatasetRow) -> dict[str, Any]
 
 
 def _submit_training(background_tasks: BackgroundTasks, request: TrainRequest, kind: str):
-    _reject_oversized_forest(request.model_name, request.horizon)
+    _reject_oversized_run(request.model_name, request.horizon)
     session = db_session()
     try:
         dataset = _dataset_or_404(session, request.dataset_id)
@@ -407,7 +418,7 @@ def predict_energy(request: ForecastRequest, background_tasks: BackgroundTasks) 
 @app.post("/api/experiments/run", response_model=JobResponse)
 def run_experiment(request: ExperimentRunRequest, background_tasks: BackgroundTasks) -> JobResponse:
     _require_energy_measurement(request)
-    _reject_oversized_forest(request.model_name, request.horizon)
+    _reject_oversized_run(request.model_name, request.horizon)
     session = db_session()
     try:
         dataset = _dataset_or_404(session, request.dataset_id)
@@ -417,7 +428,7 @@ def run_experiment(request: ExperimentRunRequest, background_tasks: BackgroundTa
         )
 
         def task() -> dict[str, Any]:
-            if request.model_name.lower() in {"quantile", "quantile_direct", "lightgbm_quantile"}:
+            if request.model_name.lower() in QUANTILE_MODELS:
                 result = run_probabilistic_experiment(
                     **_run_scope(dataset.dataset_id),
                     root=dataset.root_path,
@@ -466,6 +477,21 @@ def run_probabilistic(
     return run_experiment(request, background_tasks)
 
 
+# Bulky details that no list view shows; the single-experiment endpoint returns them.
+DETAIL_ONLY = {
+    "measurement_metadata": {"source_provenance", "energy_conversion_summary"},
+    "model_architecture": {"feature_columns", "normalization", "training_history"},
+}
+
+
+def _list_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
+    result = dict(metadata or {})
+    for section, hidden in DETAIL_ONLY.items():
+        if isinstance(result.get(section), dict):
+            result[section] = {k: v for k, v in result[section].items() if k not in hidden}
+    return result
+
+
 def _model_usable(metadata: dict[str, Any] | None) -> bool:
     """A saved tree model opens only with the scikit-learn version that wrote it."""
     metadata = metadata or {}
@@ -487,7 +513,7 @@ def list_experiments() -> list[dict[str, Any]]:
                 "building_id": row.building_id,
                 "feature_configuration": row.feature_configuration,
                 "metrics": row.metrics,
-                "metadata": row.metadata_json,
+                "metadata": _list_metadata(row.metadata_json),
                 "model_usable": _model_usable(row.metadata_json),
             }
             for row in list_experiment_rows(session)
@@ -585,7 +611,7 @@ def compare_experiments(request: CompareRequest) -> dict[str, Any]:
 @app.post("/api/experiments/robustness", response_model=JobResponse)
 def run_robustness(request: RobustnessRequest, background_tasks: BackgroundTasks) -> JobResponse:
     _require_energy_measurement(request)
-    _reject_oversized_forest(request.model_name, request.horizon)
+    _reject_oversized_run(request.model_name, request.horizon)
     # The shared service is intentionally queued; the actual metric run uses
     # the same registered data path and corruption configuration as the CLI.
     session = db_session()
@@ -638,7 +664,7 @@ def run_robustness(request: RobustnessRequest, background_tasks: BackgroundTasks
 @app.post("/api/experiments/transfer", response_model=JobResponse)
 def run_transfer(request: TransferRequest, background_tasks: BackgroundTasks) -> JobResponse:
     _require_energy_measurement(request)
-    _reject_oversized_forest(request.model_name, request.horizon)
+    _reject_oversized_run(request.model_name, request.horizon)
     session = db_session()
     try:
         dataset = _dataset_or_404(session, request.dataset_id)

@@ -54,3 +54,16 @@ button { cursor: pointer; }
 @media (max-width: 1050px) { body { min-width: 720px; }.two-column-grid, .three-column-grid { grid-template-columns: minmax(0, 1fr); } }
 main input:not([type=range]), main select { color: #c5d2e6; background: #0c1626; border: 1px solid #2a3c57; border-radius: 5px; padding: 9px 11px; font-size: 12px; text-transform: none; letter-spacing: 0; }
 .panel > p, .measurement-editor > span { color: #7b8ba3; font-size: 12px; line-height: 1.55; }.panel caption { text-align: left; color: #7b8ba3; font-size: 12px; padding: 4px 8px 10px; }button:disabled { opacity: .55; cursor: default; }
+.panel { min-width: 0; overflow-x: auto; }
+@media (max-width: 800px) {
+  body { min-width: 0; }
+  .app-shell { display: block; }
+  .sidebar { position: static; width: 100%; padding: 16px; }
+  .brand-block { padding-bottom: 14px; }.workspace-label, .sidebar-footer { display: none; }
+  .nav-list { display: flex; flex-wrap: wrap; }.nav-item { padding: 8px 10px; }
+  .main-content { margin-left: 0; width: 100%; padding: 0 16px 32px; }
+  .topbar { height: auto; padding: 18px 0; gap: 10px; }
+  .stats-grid, .stats-grid.small { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .hero-panel, .section-header { flex-direction: column; align-items: flex-start; gap: 14px; }.hero-metric { border-left: 0; padding-left: 0; }
+  main select, main input { max-width: 100%; }.bar-name { width: 45%; }
+}

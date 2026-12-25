@@ -225,6 +225,17 @@ The dashboard was tested against a live backend with persisted quantiles, SHAP, 
 The completed pilot uses 1–14 September 2016 and has nine completed tasks with no blocked tasks or software failures. The user approved a shared 90-day full-study cohort and chose to retain the current unrestricted models for a larger computer. The complete seven-building, four-horizon, three-seed matrix remains pending that execution environment. The prepared protocol records its actual selected dates and retains existing model settings.
 
 
+## Exact versions and saved study files
+
+`requirements-lock.txt` lists the exact package versions used. The saved dashboard models open only with the scikit-learn version that wrote them.
+
+The study predictions are in `artifacts/study/896f681a9a8cb146`, outside Git. Everything except its `tables` folder is about 85 MB; `tables` is about 1.7 GB and can be rebuilt from the dataset. Check that the files, or a copy with or without `tables`, are unchanged:
+
+```bash
+python scripts/study_checksums.py
+python scripts/study_checksums.py --folder path/to/copy
+```
+
 ## Two-stage occupancy study
 
 `docs/STUDY_PROTOCOL.md` fixes the design and selection rules. Run the stages in order:
