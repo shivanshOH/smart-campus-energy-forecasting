@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -764,6 +765,12 @@ def _prepare_issue_table(
     return table, merged, boundaries, lookback_steps, horizon_steps
 
 
+def spread_sample(frame: pd.DataFrame, rows: int = 64) -> pd.DataFrame:
+    """Evenly spaced rows, so a sample covers the whole period and not just its start."""
+    positions = np.linspace(0, len(frame) - 1, min(rows, len(frame))).astype(int)
+    return frame.iloc[positions]
+
+
 def run_training_experiment(
     *,
     root: str | Path,
@@ -937,8 +944,8 @@ def run_training_experiment(
                     "model": model,
                     "feature_columns": list(table.features.columns),
                     "reference_features": table.features.loc[test_mask].head(1),
-                    "explanation_features": table.features.loc[test_mask].head(64),
-                    "explanation_targets": table.targets.loc[test_mask].head(64),
+                    "explanation_features": spread_sample(table.features.loc[test_mask]),
+                    "explanation_targets": spread_sample(table.targets.loc[test_mask]),
                     "normalization": normalization,
                 },
                 temporary_checkpoint,
@@ -951,6 +958,7 @@ def run_training_experiment(
     model_architecture = {
         "family": "pytorch_sequence" if is_sequence_model else "sklearn_direct",
         "one_estimator_per_horizon": not is_sequence_model,
+        "sklearn_version": None if is_sequence_model else version("scikit-learn"),
         "feature_columns": list(table.features.columns),
         "forecast_preview": point_preview,
         "normalization": normalization,

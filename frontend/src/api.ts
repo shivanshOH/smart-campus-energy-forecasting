@@ -30,6 +30,7 @@ export type Dataset = {
 };
 
 export type Experiment = {
+  model_usable?: boolean;
   experiment_id: string;
   dataset_id: string;
   model_name: string;
@@ -73,6 +74,9 @@ export type ScenarioResult = {
   baseline: number[][];
   scenario: number[][];
   difference: number[][];
+  sample_rows: number;
+  mean_baseline: number[];
+  mean_scenario: number[];
 };
 
 export type StudyComparison = {
@@ -102,7 +106,10 @@ export type StudyStage = {
   }[];
 };
 
+export type TransferScore = { building: string; horizon: string; days: number; setting: string; occupancy: boolean; mae_ratio: number };
+
 export type Study = {
+  transfer?: TransferScore[] | null;
   selection: { per_horizon: Record<string, { model: string; estimator: string }> } | null;
   validation: StudyStage | null;
   test: StudyStage | null;

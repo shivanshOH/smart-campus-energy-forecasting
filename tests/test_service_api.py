@@ -386,4 +386,54 @@ def test_study_endpoint_reports_missing_stages_as_null(tmp_path, monkeypatch) ->
     monkeypatch.setattr(main.settings, "study_evidence_root", tmp_path)
     (tmp_path / "selection.json").write_text('{"status": "frozen"}')
     body = TestClient(app).get("/api/study").json()
-    assert body == {"selection": {"status": "frozen"}, "validation": None, "test": None}
+    assert body == {
+        "selection": {"status": "frozen"},
+        "validation": None,
+        "test": None,
+        "transfer": None,
+    }
+
+
+def test_study_endpoint_scales_transfer_errors_by_the_better_simple_rule(
+    tmp_path, monkeypatch
+) -> None:
+    from campus_forecast.api import main
+
+    monkeypatch.setattr(main.settings, "study_evidence_root", tmp_path)
+    (tmp_path / "test-scores.csv").write_text(
+        "building,horizon,model,mae\nacb,1h,persistence,10\nacb,1h,seasonal_naive,20\n"
+        "acb,1h,lightgbm,1\n"
+    )
+    (tmp_path / "transfer-test-scores.csv").write_text(
+        "building,horizon,features,days,setting,mae\nacb,1h,C,0,zero_shot,9\n"
+        "acb,1h,E1,0,zero_shot,12\n"
+    )
+    rows = TestClient(app).get("/api/study").json()["transfer"]
+    assert [(row["occupancy"], row["mae_ratio"]) for row in rows] == [(False, 0.9), (True, 1.2)]
+
+
+def test_only_models_saved_by_the_installed_version_are_offered(tmp_path) -> None:
+    import sklearn
+
+    from campus_forecast.api.main import _model_usable
+
+    saved = tmp_path / "model.joblib"
+    saved.write_bytes(b"x")
+
+    def usable(version, path=saved):
+        return _model_usable(
+            {"model_architecture": {"sklearn_version": version}, "checkpoint_path": str(path)}
+        )
+
+    assert usable(sklearn.__version__)
+    assert not usable("0.0.1")
+    assert not usable(None)
+    assert not usable(sklearn.__version__, tmp_path / "missing.joblib")
+    assert not _model_usable(None)
+
+
+def test_spread_sample_covers_the_whole_period() -> None:
+    sample = services_module.spread_sample(pd.DataFrame({"x": range(1000)}))
+    assert len(sample) == 64
+    assert sample["x"].iloc[0] == 0 and sample["x"].iloc[-1] == 999
+    assert len(services_module.spread_sample(pd.DataFrame({"x": range(5)}))) == 5

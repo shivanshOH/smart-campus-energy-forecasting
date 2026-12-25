@@ -222,5 +222,8 @@ def scenario_prediction(
         "baseline": baseline.tolist(),
         "scenario": scenario_values.tolist(),
         "difference": (scenario_values - baseline).tolist(),
+        "sample_rows": len(features),
+        "mean_baseline": baseline.mean(axis=0).tolist(),
+        "mean_scenario": scenario_values.mean(axis=0).tolist(),
         "request": scenario.__dict__,
     }

@@ -7,7 +7,7 @@ Updated 25 December 2026. This page replaces older status reports.
 - Seven-building occupancy study, with the test period opened once: `STUDY_RESULTS.md`.
 - Correction of a 4.5 hour fault in the 2017 energy times: `ENERGY_CLOCK_CORRECTION.md`.
 - Unseen-building, uncertainty, robustness, explanation and alert studies on the test period.
-- Dashboard page "Study results", reading saved evidence.
+- Dashboard pages "Study results" and "Cross-building", reading saved evidence.
 
 ## Answer so far
 
@@ -17,7 +17,7 @@ Predicted occupancy gave no reliable improvement. Actual future occupancy, which
 
 - Final report and presentation.
 - The unrestricted full matrix is on hold and has not been run.
-- Old pilot forest models do not load in the current environment, so the dashboard's older explanations need newly trained models.
+- The Explainability and Scenario pages use 14 demonstration models trained on August-September 2016 by `scripts/train_dashboard_models.py`. They are separate from the final study. Older pilot models do not load in the current environment and are not offered there.
 - The dashboard replays saved data. It is not a live forecast.
 
 ## Do not use

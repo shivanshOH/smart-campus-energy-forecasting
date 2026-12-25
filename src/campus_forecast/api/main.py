@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import json
+from contextlib import suppress
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
+import joblib  # noqa: F401  loaded at startup: first use inside a request could stall
+import pandas as pd
+import sklearn.ensemble  # noqa: F401
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi import Path as ApiPath
 from fastapi.middleware.cors import CORSMiddleware
@@ -56,6 +61,9 @@ from campus_forecast.storage import (
     upsert_dataset,
 )
 from campus_forecast.utils import json_dump
+
+with suppress(ImportError):  # optional; explanations report it when missing
+    import shap  # noqa: F401
 
 settings = get_settings()
 settings.ensure_directories()
@@ -420,6 +428,14 @@ def run_probabilistic(
     return run_experiment(request, background_tasks)
 
 
+def _model_usable(metadata: dict[str, Any] | None) -> bool:
+    """A saved tree model opens only with the scikit-learn version that wrote it."""
+    metadata = metadata or {}
+    saved = (metadata.get("model_architecture") or {}).get("sklearn_version")
+    path = metadata.get("checkpoint_path")
+    return bool(saved == version("scikit-learn") and path and Path(path).exists())
+
+
 @app.get("/api/experiments")
 def list_experiments() -> list[dict[str, Any]]:
     session = db_session()
@@ -434,6 +450,7 @@ def list_experiments() -> list[dict[str, Any]]:
                 "feature_configuration": row.feature_configuration,
                 "metrics": row.metrics,
                 "metadata": row.metadata_json,
+                "model_usable": _model_usable(row.metadata_json),
             }
             for row in list_experiment_rows(session)
         ]
@@ -685,7 +702,7 @@ def run_scenario(request: ScenarioRunRequest) -> dict[str, Any]:
         raise HTTPException(
             status_code=422, detail=f"Could not load model checkpoint: {exc}"
         ) from exc
-    reference = payload.get("reference_features")
+    reference = payload.get("explanation_features", payload.get("reference_features"))
     model = payload.get("model")
     if reference is None or model is None:
         raise HTTPException(status_code=422, detail="Checkpoint has no scenario reference features")
@@ -738,7 +755,23 @@ def study_results() -> dict[str, Any]:
         "selection": read("selection"),
         "validation": read("validation-summary"),
         "test": read("test-summary"),
+        "transfer": _study_transfer(settings.study_evidence_root),
     }
+
+
+def _study_transfer(folder: Path) -> list[dict[str, Any]] | None:
+    """Unseen-building test errors, relative to each building's better simple rule."""
+    paths = [folder / "transfer-test-scores.csv", folder / "test-scores.csv"]
+    if not all(path.exists() for path in paths):
+        return None
+    transfer, scores = (pd.read_csv(path) for path in paths)
+    rules = scores[scores["model"].isin(["persistence", "seasonal_naive"])]
+    best = rules.groupby(["building", "horizon"])["mae"].min().rename("rule_mae")
+    transfer = transfer.join(best, on=["building", "horizon"])
+    transfer["mae_ratio"] = transfer["mae"] / transfer["rule_mae"]
+    transfer["occupancy"] = transfer["features"] != "C"
+    columns = ["building", "horizon", "days", "setting", "occupancy", "mae_ratio"]
+    return transfer[columns].to_dict("records")
 
 
 @app.get("/api/reports/{experiment_id}.html")

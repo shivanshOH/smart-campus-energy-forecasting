@@ -82,11 +82,8 @@ import {
 
 
 
-  ScenarioResult,
-
-
-
 } from "./api";
+import { ExplainabilityPage, ScenarioPage, StudyTransfer } from "./ModelPages";
 import { StudyPage } from "./StudyPage";
 
 
@@ -1500,7 +1497,7 @@ function TransferPage({ buildings, experiments, measurement, onMeasurementChange
 
 
 
-  return <div className="page-stack"><SectionHeader title="Cross-building generalization" subtitle="Zero-shot uses no labelled target examples for fitting; historical target context is permitted at inference." /><div className="control-panel"><label>Saved suite<select value={selectedSuite} onChange={(event) => setSuite(event.target.value)}><option value="">Select suite</option>{suiteIds.map((id) => <option key={id} value={id}>{id}</option>)}</select></label><label>Unseen target<select value={target} onChange={(event) => setTarget(event.target.value)}><option value="">Select target</option>{buildings.map((item) => <option key={item.building_id} value={item.building_id}>{item.name}</option>)}</select></label><label>Workflow<select value={String(allFolds)} onChange={(event) => setAllFolds(event.target.value === "true")}><option value="false">Selected fold</option><option value="true">All seven folds</option></select></label><button className="primary-button" onClick={() => void run()}>Run transfer experiment →</button></div><MeasurementEditor value={measurement} onChange={onMeasurementChange} /><div className="notice-line">{status}</div><div className="stats-grid small"><StatCard label="Completed target folds" value={String(completedFolds)} detail="7 planned; completed results only" /><StatCard label="Adaptation budgets" value="5" detail="1 / 3 / 7 / 14 / 30 days" tone="teal" /><StatCard label="Saved transfer runs" value={String(suiteRuns.length)} detail="Completed runs in selected suite" tone="purple" /></div><div className="panel"><SectionHeader title="Transferability result" subtitle="Persisted transfer metadata" />{transfer ? <pre className="result-pre">{JSON.stringify(transfer.metadata?.model_architecture?.transferability_matrix ?? {}, null, 2)}</pre> : <EmptyState>Awaiting a real transfer experiment.</EmptyState>}</div></div>;
+  return <div className="page-stack"><StudyTransfer /><SectionHeader title="Run a new experiment" subtitle="Zero-shot uses no labelled target examples for fitting; historical target context is permitted at inference." /><div className="control-panel"><label>Saved suite<select value={selectedSuite} onChange={(event) => setSuite(event.target.value)}><option value="">Select suite</option>{suiteIds.map((id) => <option key={id} value={id}>{id}</option>)}</select></label><label>Unseen target<select value={target} onChange={(event) => setTarget(event.target.value)}><option value="">Select target</option>{buildings.map((item) => <option key={item.building_id} value={item.building_id}>{item.name}</option>)}</select></label><label>Workflow<select value={String(allFolds)} onChange={(event) => setAllFolds(event.target.value === "true")}><option value="false">Selected fold</option><option value="true">All seven folds</option></select></label><button className="primary-button" onClick={() => void run()}>Run transfer experiment →</button></div><MeasurementEditor value={measurement} onChange={onMeasurementChange} /><div className="notice-line">{status}</div><div className="stats-grid small"><StatCard label="Completed target folds" value={String(completedFolds)} detail="7 planned; completed results only" /><StatCard label="Adaptation budgets" value="5" detail="1 / 3 / 7 / 14 / 30 days" tone="teal" /><StatCard label="Saved transfer runs" value={String(suiteRuns.length)} detail="Completed runs in selected suite" tone="purple" /></div><div className="panel"><SectionHeader title="Transferability result" subtitle="Persisted transfer metadata" />{transfer ? <pre className="result-pre">{JSON.stringify(transfer.metadata?.model_architecture?.transferability_matrix ?? {}, null, 2)}</pre> : <EmptyState>Awaiting a real transfer experiment.</EmptyState>}</div></div>;
 
 
 
@@ -1589,32 +1586,6 @@ function ModelPage({ experiments }: { experiments: Experiment[] }) {
   return <div className="page-stack"><SectionHeader title="Model comparison" subtitle="Only matching dataset, building, units, horizon, test sample, features and measurement settings are compared." /><label>Reference experiment<select value={reference?.experiment_id ?? ""} onChange={(event) => setReferenceId(event.target.value)}><option value="">Select reference</option>{eligible.map((item) => <option key={item.experiment_id} value={item.experiment_id}>{item.model_name} · {item.building_id} · {item.experiment_id.slice(0, 8)}</option>)}</select></label><div className="panel chart-panel">{data.length ? <div className="chart-wrap large"><ResponsiveContainer width="100%" height="100%"><BarChart data={data}><CartesianGrid strokeDasharray="3 3" stroke="#253149" vertical={false} /><XAxis dataKey="name" stroke="#73819a" /><YAxis stroke="#73819a" /><Tooltip /><Bar dataKey="mae" fill="#5da9ff" name="MAE" /></BarChart></ResponsiveContainer></div> : <EmptyState>No compatible completed experiments.</EmptyState>}</div><div className="notice-line">{compatible.length} compatible completed runs. Additional configurations are excluded from this comparison.</div></div>;
 
 }
-
-
-
-function ExplainabilityPage({ experiments }: { experiments: Experiment[] }) {
-
-  const [selected, setSelected] = useState("");
-
-  const [horizon, setHorizon] = useState(1);
-
-  const [result, setResult] = useState<any>(null);
-
-  const [status, setStatus] = useState("");
-
-  const load = async () => { if (!selected) return; try { setStatus("Loading fitted model explanations…"); setResult(await api.explanation(selected, horizon)); setStatus(""); } catch (reason) { setStatus(reason instanceof Error ? reason.message : "Explanation failed"); } };
-
-  return <div className="page-stack"><SectionHeader title="Explainability" subtitle="Persisted fitted artifacts, by forecast horizon. Attribution is non-causal." /><div className="control-panel"><label>Experiment<select value={selected} onChange={(event) => setSelected(event.target.value)}><option value="">Select experiment</option>{experiments.filter((item) => item.metadata?.checkpoint_path).map((item) => <option key={item.experiment_id} value={item.experiment_id}>{item.model_name} · {item.building_id}</option>)}</select></label><label>Horizon step<input type="number" min="1" max={experiments.find((item) => item.experiment_id === selected)?.metadata?.forecast_horizon_steps ?? 1} value={horizon} onChange={(event) => setHorizon(Number(event.target.value))} /></label><button className="primary-button" onClick={() => void load()}>Load explanation</button></div><div className="notice-line">{status}</div>{result?.note && <div className="notice-line">{result.note}</div>}{result?.limitations?.map((note: string) => <div className="notice-line" key={note}>{note}</div>)}{[["Tree feature importance", result?.feature_importance], ["Permutation importance", result?.permutation], ["SHAP", result?.shap], ["Occupancy, weather, calendar and energy contribution", result?.groups]].map(([title, rows]) => <div className="panel" key={String(title)}><SectionHeader title={String(title)} />{rows?.length ? <pre className="result-pre">{JSON.stringify(rows, null, 2)}</pre> : <EmptyState>No supported result available for this method.</EmptyState>}</div>)}</div>;
-
-}
-
-
-
-function ScenarioPage({ experiments }: { experiments: Experiment[] }) { const eligible = experiments.filter((item) => item.metadata?.checkpoint_path && item.metadata?.model_architecture?.family === "sklearn_direct"); const [selected, setSelected] = useState(eligible[0]?.experiment_id ?? ""); useEffect(() => { if (!selected && eligible[0]) setSelected(eligible[0].experiment_id); }, [selected, eligible]); const [occupancy, setOccupancy] = useState(0); const [humidity, setHumidity] = useState(0); const [workingDay, setWorkingDay] = useState(""); const [temperature, setTemperature] = useState(0); const [result, setResult] = useState<ScenarioResult | null>(null); const [status, setStatus] = useState(""); const run = async () => { if (!selected) { setStatus("Select an experiment with a saved checkpoint."); return; } setStatus("Running scenario…"); try { setResult(await api.scenario({ experiment_id: selected, occupancy_multiplier: 1 + occupancy / 100, temperature_delta_c: temperature, humidity_delta_pct: humidity, working_day_override: workingDay === "" ? undefined : Number(workingDay) })); setStatus("Scenario completed."); } catch (reason) { setStatus(reason instanceof Error ? reason.message : "Scenario failed"); } }; return <div className="page-stack"><SectionHeader title="Scenario simulator" subtitle="Model-based what-if analysis, not causal energy-savings evidence." action={<span className="soft-badge orange">Non-causal</span>} /><div className="two-column-grid"><div className="panel"><SectionHeader title="Scenario inputs" /><label>Experiment<select value={selected} onChange={(event) => setSelected(event.target.value)}><option value="">Select experiment</option>{eligible.map((item) => <option key={item.experiment_id} value={item.experiment_id}>{item.model_name} · {item.feature_configuration}</option>)}</select></label><label className="range-label"><span>Occupancy change <strong>{occupancy > 0 ? "+" : ""}{occupancy}%</strong></span><input type="range" min={-50} max={100} value={occupancy} onChange={(event) => setOccupancy(Number(event.target.value))} /></label><label className="range-label"><span>Temperature delta <strong>{temperature > 0 ? "+" : ""}{temperature}°C</strong></span><input type="range" min={-10} max={10} value={temperature} onChange={(event) => setTemperature(Number(event.target.value))} /></label><label>Humidity delta (percentage points)<input type="number" min="-100" max="100" value={humidity} onChange={(event) => setHumidity(Number(event.target.value))} /></label><label>Working-day scenario<select value={workingDay} onChange={(event) => setWorkingDay(event.target.value)}><option value="">Keep calendar</option><option value="1">Working day</option><option value="0">Non-working day</option></select></label><button className="primary-button" onClick={() => void run()}>Run model scenario →</button><div className="notice-line">{status}</div></div><div className="panel scenario-result"><span className="card-label">MODEL-BASED OUTPUT</span>{result ? <><strong>{result.difference[0]?.[0]?.toFixed(3) ?? "—"}</strong><p>{result.interpretation}</p></> : <><strong>—</strong><p>Predictions appear after selecting a fitted experiment with a saved checkpoint.</p></>}</div></div></div>; }
-
-
-
-
 
 
 
