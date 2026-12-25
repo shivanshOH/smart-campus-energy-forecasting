@@ -17,13 +17,15 @@ it("names inputs in plain words", () => {
 });
 
 it("offers only usable models and shows the explanation", async () => {
-  vi.stubGlobal("fetch", reply({ sample_rows: 64, limitations: [], groups: [{ group: "historical_energy", permutation_mae_increase: 12 }], shap: [{ feature: "energy_wh_lag_0", mean_abs_shap: 7 }] }));
+  vi.stubGlobal("fetch", reply({ sample_rows: 64, limitations: [], groups: [{ group: "historical_energy", permutation_mae_increase: 12 }], shap: [{ feature: "energy_wh_lag_0", mean_abs_shap: 7 }, { feature: "hour_sin_lag_0", mean_abs_shap: 2 }, { feature: "hour_cos_lag_0", mean_abs_shap: 1 }] }));
   render(<ExplainabilityPage experiments={models} />);
   expect(screen.queryByText(/Boys hostel/)).toBeNull();
   await waitFor(() => expect((screen.getByLabelText("Model") as HTMLSelectElement).value).toBe("new"));
   fireEvent.click(screen.getByRole("button", { name: "Explain model" }));
   expect(await screen.findByText("Historical energy")).toBeTruthy();
   expect(screen.getByText("7.0 Wh")).toBeTruthy();
+  expect(screen.getAllByText("Time of day, latest")).toHaveLength(1);
+  expect(screen.getByText("3.0 Wh")).toBeTruthy();
 });
 
 it("reports a scenario as a percentage change and clears it when inputs change", async () => {

@@ -73,8 +73,10 @@ export function ExplainabilityPage({ experiments }: { experiments: Experiment[] 
     try { setResult(await api.explanation(selected, Math.min(step, steps))); setStatus(""); }
     catch (reason) { setStatus(message(reason, "Explanation failed")); }
   };
-  const top = (rows: any[] | undefined, name: string, value: string) =>
-    (rows ?? []).slice(0, TOP).map((row) => ({ name: inputLabel(String(row[name])), value: Number(row[value]) }));
+  // Clock inputs are stored as a sine and a cosine; show each pair as one input.
+  const totals = new Map<string, number>();
+  for (const row of result?.shap ?? []) totals.set(inputLabel(row.feature), (totals.get(inputLabel(row.feature)) ?? 0) + row.mean_abs_shap);
+  const top = Array.from(totals, ([name, value]) => ({ name, value })).sort((a, b) => b.value - a.value).slice(0, TOP);
   return (
     <div className="page-stack">
       <h2>What does the model rely on?</h2>
@@ -93,8 +95,8 @@ export function ExplainabilityPage({ experiments }: { experiments: Experiment[] 
       {result && <>
         <Bars title="Groups of inputs" note={`Rise in average error when a whole group is shuffled, over ${result.sample_rows} test readings. Zero or less is shown without a bar.`}
           rows={(result.groups ?? []).map((row: any) => ({ name: inputLabel(row.group), value: Number(row.permutation_mae_increase) })).sort((a: any, b: any) => b.value - a.value)} />
-        <Bars title={`Top ${TOP} single inputs`} note="Average size of each input's effect on the forecast (SHAP). It does not show whether the effect is up or down."
-          rows={top(result.shap, "feature", "mean_abs_shap")} />
+        <Bars title={`Top ${TOP} single inputs`} note="Average size of each input's effect on the forecast (SHAP). The two parts of each clock input are added together. It does not show whether the effect is up or down."
+          rows={top} />
         {result.limitations?.map((note: string) => <div className="notice-line" key={note}>{note}</div>)}
       </>}
     </div>
