@@ -28,6 +28,7 @@ class JobStore:
     def __init__(self) -> None:
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
+        self._one_run = threading.Lock()  # training runs share one computer: run them in turn
 
     def submit(self, background_tasks: BackgroundTasks, task: Callable[[], Any]) -> Job:
         job = Job(job_id=uuid.uuid4().hex)
@@ -37,7 +38,11 @@ class JobStore:
         return job
 
     def _run(self, job_id: str, task: Callable[[], Any]) -> None:
-        job = self.get(job_id)
+        with self._one_run:
+            self._execute(self.get(job_id), task)
+
+    @staticmethod
+    def _execute(job: Job, task: Callable[[], Any]) -> None:
         with job.lock:
             job.status = "running"
         try:

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Study } from "./api";
+import { buildingName, modelName } from "./ModelPages";
 
 const horizons = ["10m", "1h", "6h", "24h"];
 const signed = (value: number) => `${value > 0 ? "+" : ""}${value.toFixed(1)}%`;
@@ -42,7 +43,7 @@ export function StudyPage() {
               return (
                 <tr key={horizon}>
                   <td>{horizon}</td>
-                  <td>{choice.model}</td>
+                  <td>{modelName(choice.model)}</td>
                   <td>{ratio === undefined ? "—" : signed((ratio - 1) * 100)}</td>
                   <td>{row ? signed(row.mean_change_percent) : "—"}</td>
                   <td>{row ? `${row.buildings_improved} of ${row.buildings}` : "—"}</td>
@@ -64,7 +65,7 @@ export function StudyPage() {
             <tbody>
               {alerts.slice(0, 50).map((alert) => (
                 <tr key={`${alert.building}-${alert.start}`}>
-                  <td>{alert.building}</td>
+                  <td>{buildingName(alert.building)}</td>
                   <td>{new Date(alert.start).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })}</td>
                   <td>{alert.readings}</td>
                   <td>{alert.direction}</td>

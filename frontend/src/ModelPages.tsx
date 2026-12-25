@@ -8,14 +8,27 @@ const HORIZONS = ["10m", "1h", "6h", "24h"];
 const DAYS = [0, 1, 3, 7, 14, 30];
 const TOP = 10;
 
-const buildingName = (id?: string | null) => BUILDING_NAMES[id ?? ""] ?? id ?? "Unknown";
+export const buildingName = (id?: string | null) => BUILDING_NAMES[id ?? ""] ?? id ?? "Unknown";
 const message = (reason: unknown, fallback: string) => (reason instanceof Error ? reason.message : fallback);
 const signed = (value: number, digits = 1) => `${value > 0 ? "+" : ""}${value.toFixed(digits)}`;
+
+export const FEATURE_NAMES: Record<string, string> = {
+  A: "energy only", B: "energy and calendar", C: "energy, weather and calendar", D: "past occupancy", E: "predicted occupancy", F: "actual future occupancy (diagnostic)",
+};
+const MODEL_NAMES: Record<string, string> = {
+  lightgbm: "LightGBM", lightgbm_change: "LightGBM (predicts change)", random_forest: "Random Forest", linear_regression: "Linear Regression", decode_lstm: "DECODE-style LSTM", quantile_direct_conformal: "Quantile + conformal", seasonal_naive_occupancy: "Seasonal naive occupancy", tree_occupancy: "Gradient boosting occupancy",
+};
+export function modelName(name: string): string {
+  const [, prefix, rest] = name.match(/^(transfer|robustness)_(.*)$/) ?? [];
+  return prefix ? `${prefix === "transfer" ? "Cross-building" : "Robustness"}: ${modelName(rest)}` : MODEL_NAMES[name] ?? name.replaceAll("_", " ");
+}
+export const aheadText = (steps: number) => (steps < 6 ? `${steps * 10} min` : `${steps / 6} h`);
 
 function modelLabel(item: Experiment) {
   const steps = item.metadata?.forecast_horizon_steps ?? 1;
   const ahead = steps === 1 ? "10 minutes" : `${(steps * 10) / 60} hour${steps === 6 ? "" : "s"}`;
-  return `${buildingName(item.building_id)} · up to ${ahead} ahead`;
+  const occupancy = item.feature_configuration?.startsWith("E_") ? "" : ` · ${FEATURE_NAMES[item.feature_configuration?.charAt(0)] ?? "other inputs"}`;
+  return `${buildingName(item.building_id)} · up to ${ahead} ahead${occupancy}${item.model_name === "lightgbm" ? "" : ` · ${modelName(item.model_name)}`}`;
 }
 
 /** Turns "energy_wh_lag_3" into "Energy, 30 min before". */
@@ -37,7 +50,13 @@ function useUsableModels(experiments: Experiment[]) {
   const [selected, setSelected] = useState("");
   const first = usable[0]?.experiment_id;
   useEffect(() => { if (!selected && first) setSelected(first); }, [selected, first]);
-  return { usable, selected, setSelected, model: usable.find((item) => item.experiment_id === selected) };
+  // Two runs can share a description, for example with different seeds; add the ID then.
+  const labels = new Map(usable.map((item) => {
+    const label = modelLabel(item);
+    const repeated = usable.filter((other) => modelLabel(other) === label).length > 1;
+    return [item.experiment_id, repeated ? `${label} · ${item.experiment_id.slice(0, 4)}` : label];
+  }));
+  return { labels, usable, selected, setSelected, model: usable.find((item) => item.experiment_id === selected) };
 }
 
 function Bars({ title, note, rows }: { title: string; note: string; rows: { name: string; value: number }[] }) {
@@ -62,7 +81,7 @@ function Bars({ title, note, rows }: { title: string; note: string; rows: { name
 }
 
 export function ExplainabilityPage({ experiments }: { experiments: Experiment[] }) {
-  const { usable, selected, setSelected, model } = useUsableModels(experiments);
+  const { labels, usable, selected, setSelected, model } = useUsableModels(experiments);
   const [step, setStep] = useState(1);
   const [result, setResult] = useState<any>(null);
   const [status, setStatus] = useState("");
@@ -84,7 +103,7 @@ export function ExplainabilityPage({ experiments }: { experiments: Experiment[] 
       <div className="control-panel">
         <label>Model<select value={selected} onChange={(event) => { setSelected(event.target.value); setStep(1); setResult(null); }}>
           {usable.length === 0 && <option value="">No usable model</option>}
-          {usable.map((item) => <option key={item.experiment_id} value={item.experiment_id}>{modelLabel(item)}</option>)}
+          {usable.map((item) => <option key={item.experiment_id} value={item.experiment_id}>{labels.get(item.experiment_id)}</option>)}
         </select></label>
         <label>Forecast time<select value={step} onChange={(event) => { setStep(Number(event.target.value)); setResult(null); }}>
           {Array.from({ length: steps }, (_, index) => <option key={index} value={index + 1}>{(index + 1) * 10} minutes ahead</option>)}
@@ -104,7 +123,7 @@ export function ExplainabilityPage({ experiments }: { experiments: Experiment[] 
 }
 
 export function ScenarioPage({ experiments }: { experiments: Experiment[] }) {
-  const { usable, selected, setSelected } = useUsableModels(experiments);
+  const { labels, usable, selected, setSelected } = useUsableModels(experiments);
   const [occupancy, setOccupancy] = useState(0);
   const [temperature, setTemperature] = useState(0);
   const [humidity, setHumidity] = useState(0);
@@ -130,7 +149,7 @@ export function ScenarioPage({ experiments }: { experiments: Experiment[] }) {
         <div className="panel">
           <label>Model<select value={selected} onChange={(event) => change(() => setSelected(event.target.value))}>
             {usable.length === 0 && <option value="">No usable model</option>}
-            {usable.map((item) => <option key={item.experiment_id} value={item.experiment_id}>{modelLabel(item)}</option>)}
+            {usable.map((item) => <option key={item.experiment_id} value={item.experiment_id}>{labels.get(item.experiment_id)}</option>)}
           </select></label>
           <label className="range-label"><span>Predicted occupancy <strong>{signed(occupancy, 0)}%</strong></span><input type="range" min={-50} max={100} value={occupancy} onChange={(event) => change(() => setOccupancy(Number(event.target.value)))} /></label>
           <label className="range-label"><span>Temperature <strong>{signed(temperature, 0)}°C</strong></span><input type="range" min={-10} max={10} value={temperature} onChange={(event) => change(() => setTemperature(Number(event.target.value)))} /></label>

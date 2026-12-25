@@ -760,7 +760,8 @@ def _prepare_issue_table(
     train_mask, validation_mask, test_mask = _partition_masks(table, boundaries)
     if not train_mask.any() or not validation_mask.any() or not test_mask.any():
         raise DataUnavailableError(
-            "The selected data has too few complete windows for all three splits"
+            "Too few unbroken stretches of data to train, validate and test. "
+            "Choose a shorter forecast or fewer past hours."
         )
     return table, merged, boundaries, lookback_steps, horizon_steps
 

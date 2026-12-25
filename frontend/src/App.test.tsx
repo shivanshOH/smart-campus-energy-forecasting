@@ -41,6 +41,9 @@ describe("dashboard interactions", () => {
       expect(body.energy_measurement.source_unit).toBe("W");
       expect(body.energy_measurement.semantics).toBe("instantaneous_power");
       expect(body.energy_measurement.expected_interval_minutes).toBe(1);
+      expect(body.energy_measurement.irregular_interval_policy).toBe("use_actual_interval");
+      expect(body.model_name).toBe("lightgbm");
+      expect(body.lookback_hours).toBe(3);
     });
   });
 
@@ -63,6 +66,7 @@ describe("dashboard interactions", () => {
       expect(call).toBeDefined();
       const body = JSON.parse(String(call?.[1]?.body));
       expect(body.feature_configuration).toBe("C_energy_weather_calendar");
+      expect(body.building_id).toBe("academic");
       expect(body.occupancy_missing_percent).toBe(0);
       expect(body.weather_missing_percent).toBe(10);
     });

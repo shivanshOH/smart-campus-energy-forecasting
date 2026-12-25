@@ -14,8 +14,9 @@ export const defaultMeasurement: MeasurementConfig = {
   source_unit: "W",
   semantics: "instantaneous_power",
   target_unit: "Wh",
+  source_column: "power",
   expected_interval_minutes: 1,
-  irregular_interval_policy: "reject_gaps",
+  irregular_interval_policy: "use_actual_interval",
   gap_factor: 1.5,
   last_interval_policy: "drop",
   minimum_coverage: 1.0,
@@ -151,10 +152,10 @@ export const api = {
     post<Record<string, any>>(`/api/datasets/audit`, {
       root_path: rootPath,
       dataset_id: "i_blend",
-      dataset_version: "local",
       energy_measurement: measurement,
     }),
   energyPredict: (body: {
+    lookback_hours: number;
     building_id: string;
     horizon: string;
     model_name: string;
@@ -173,6 +174,7 @@ export const api = {
   }),
   compare: (experimentIds: string[]) => post<{ experiments: Experiment[] }>("/api/experiments/compare", { experiment_ids: experimentIds }),
   occupancyTrain: (body: {
+    lookback_hours: number;
     building_id: string;
     horizon: string;
     model_name: string;

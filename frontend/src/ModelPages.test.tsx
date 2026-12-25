@@ -4,7 +4,7 @@ import type { Experiment } from "./api";
 import { ExplainabilityPage, inputLabel, ScenarioPage, StudyTransfer } from "./ModelPages";
 
 const model = (id: string, building: string, usable: boolean) =>
-  ({ experiment_id: id, building_id: building, model_usable: usable, metadata: { forecast_horizon_steps: 6 } }) as unknown as Experiment;
+  ({ experiment_id: id, building_id: building, model_name: "lightgbm", feature_configuration: "E_predicted_occupancy", model_usable: usable, metadata: { forecast_horizon_steps: 6 } }) as unknown as Experiment;
 const models = [model("old", "bh", false), model("new", "acb", true)];
 const reply = (payload: unknown) => vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => ({ ok: true, json: async () => payload, text: async () => "" }) as Response);
 

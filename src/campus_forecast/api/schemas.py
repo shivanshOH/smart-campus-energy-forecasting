@@ -82,7 +82,9 @@ class ForecastRequest(BaseModel):
     dataset_id: str = Field(default="i_blend", min_length=1, max_length=128)
     building_id: str = Field(min_length=1, max_length=128)
     horizon: str = Field(default="1h", pattern=r"^(10m|1h|6h|24h)$")
-    model_name: str = Field(default="random_forest", min_length=1, max_length=128)
+    model_name: str = Field(default="lightgbm", min_length=1, max_length=128)
+    # Three hours, as in the frozen study: longer windows fail where readings have gaps.
+    lookback_hours: int = Field(default=3, ge=1, le=168)
     feature_configuration: FeatureConfiguration = FeatureConfiguration.PREDICTED_OCCUPANCY
     occupancy_mode: OccupancyMode = OccupancyMode.PREDICTED
     issue_timestamp: str | None = None

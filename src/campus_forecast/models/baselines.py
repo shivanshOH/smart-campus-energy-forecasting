@@ -39,6 +39,23 @@ class DirectSklearnForecaster(DirectForecaster):
             state["estimator_factory"] = None
         return state
 
+    def _fit_linear_together(self, x: np.ndarray, y: np.ndarray) -> list[object]:
+        """Least squares shares one decomposition across steps; refitting it 144 times is waste."""
+        from sklearn.linear_model import LinearRegression
+
+        shared = self.estimator_factory() if callable(self.estimator_factory) else None
+        if type(shared) is not LinearRegression or y.shape[1] == 1:
+            return []
+        shared.fit(x, y)
+        estimators = []
+        for horizon in range(y.shape[1]):
+            single = self.estimator_factory()
+            single.__dict__.update(shared.__dict__)
+            single.coef_ = shared.coef_[horizon].copy()
+            single.intercept_ = float(shared.intercept_[horizon])
+            estimators.append(single)
+        return estimators
+
     def fit(self, features: np.ndarray, targets: np.ndarray) -> DirectSklearnForecaster:
         x = np.asarray(features, dtype=float)
         y = np.asarray(targets, dtype=float)
@@ -47,7 +64,9 @@ class DirectSklearnForecaster(DirectForecaster):
         if len(x) == 0:
             raise DataValidationError("Cannot train a model with zero samples")
         self.horizon_steps = y.shape[1]
-        self.estimators = []
+        self.estimators = self._fit_linear_together(x, y)
+        if self.estimators:
+            return self
         for horizon in range(self.horizon_steps):
             estimator = (
                 self.estimator_factory()

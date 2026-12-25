@@ -18,6 +18,8 @@ Predicted occupancy gave no reliable improvement. Actual future occupancy, which
 - Final report and presentation.
 - The unrestricted full matrix is on hold and has not been run.
 - The Explainability and Scenario pages use 14 demonstration models trained on August-September 2016 by `scripts/train_dashboard_models.py`. They are separate from the final study. Older pilot models do not load in the current environment and are not offered there.
+- New runs started from the dashboard use August-September 2016 only, one at a time, so they cannot reach the October 2017 test period. Six-hour and 24-hour runs can take several minutes.
+- The Docker setup has not been tested with the current code.
 - The dashboard replays saved data. It is not a live forecast.
 
 ## Do not use

@@ -129,6 +129,27 @@ def _require_energy_measurement(request: Any) -> None:
         )
 
 
+# Runs started from the dashboard use an earlier period, so a click can neither score
+# on the study's one-time October 2017 test period nor load four years of data at once.
+EXPLORATION_PERIOD = ("2016-08-01T00:00:00+05:30", "2016-09-30T23:50:00+05:30")
+
+
+def _run_scope(dataset_id: str) -> dict[str, Any]:
+    return {
+        "experiment_root": settings.artifact_root / "experiments",
+        "analysis_period": EXPLORATION_PERIOD if dataset_id == "i_blend" else None,
+    }
+
+
+def _reject_oversized_forest(model_name: str, horizon: str) -> None:
+    """A full forest per step takes gigabytes at 36 or 144 steps."""
+    if model_name.lower() in {"random_forest", "forest", "rf"} and horizon in {"6h", "24h"}:
+        raise HTTPException(
+            status_code=422,
+            detail="Random Forest needs too much memory beyond 1 hour ahead. Choose LightGBM.",
+        )
+
+
 def _run_and_persist(task) -> dict[str, Any]:
     result = task()
     persist_result(result)
@@ -188,11 +209,15 @@ def audit_dataset(request: AuditRequest) -> dict[str, Any]:
     json_dump(result, audit_path)
     session = db_session()
     try:
+        known = session.get(DatasetRow, request.dataset_id)
+        version_label = request.dataset_version
+        if version_label == "unknown" and known is not None:
+            version_label = known.version  # auditing again must not relabel saved experiments
         upsert_dataset(
             session,
             dataset_id=request.dataset_id,
             identifier="I-BLEND" if request.dataset_id == "i_blend" else request.dataset_id,
-            version=request.dataset_version,
+            version=version_label,
             root_path=str(root),
             audit=result,
         )
@@ -248,6 +273,7 @@ def building_summary(building_id: str = ApiPath(min_length=1, max_length=128)) -
 def _training_task(request: TrainRequest, dataset: DatasetRow) -> dict[str, Any]:
     if request.model_name.lower() in {"quantile", "quantile_direct", "lightgbm_quantile"}:
         return run_probabilistic_experiment(
+            **_run_scope(dataset.dataset_id),
             root=dataset.root_path,
             dataset_id=dataset.dataset_id,
             dataset_version=dataset.version,
@@ -260,6 +286,7 @@ def _training_task(request: TrainRequest, dataset: DatasetRow) -> dict[str, Any]
             occupancy_model_name=request.occupancy_model_name,
         )
     return run_training_experiment(
+        **_run_scope(dataset.dataset_id),
         root=dataset.root_path,
         dataset_id=dataset.dataset_id,
         dataset_version=dataset.version,
@@ -275,6 +302,7 @@ def _training_task(request: TrainRequest, dataset: DatasetRow) -> dict[str, Any]
 
 
 def _submit_training(background_tasks: BackgroundTasks, request: TrainRequest, kind: str):
+    _reject_oversized_forest(request.model_name, request.horizon)
     session = db_session()
     try:
         dataset = _dataset_or_404(session, request.dataset_id)
@@ -295,6 +323,7 @@ def _submit_occupancy(background_tasks: BackgroundTasks, request: TrainRequest, 
             background_tasks,
             lambda: _run_and_persist(
                 lambda: run_occupancy_experiment(
+                    **_run_scope(dataset.dataset_id),
                     root=dataset.root_path,
                     dataset_id=dataset.dataset_id,
                     dataset_version=dataset.version,
@@ -332,6 +361,7 @@ def predict_occupancy(request: ForecastRequest, background_tasks: BackgroundTask
         building_id=request.building_id,
         model_name=request.model_name,
         horizon=request.horizon,
+        lookback_hours=request.lookback_hours,
         feature_configuration=request.feature_configuration,
         occupancy_model_name=request.occupancy_model_name,
     )
@@ -362,6 +392,7 @@ def predict_energy(request: ForecastRequest, background_tasks: BackgroundTasks) 
         building_id=request.building_id,
         model_name=request.model_name,
         horizon=request.horizon,
+        lookback_hours=request.lookback_hours,
         feature_configuration=(
             request.feature_configuration
             if request.occupancy_mode.value != "oracle"
@@ -376,16 +407,22 @@ def predict_energy(request: ForecastRequest, background_tasks: BackgroundTasks) 
 @app.post("/api/experiments/run", response_model=JobResponse)
 def run_experiment(request: ExperimentRunRequest, background_tasks: BackgroundTasks) -> JobResponse:
     _require_energy_measurement(request)
+    _reject_oversized_forest(request.model_name, request.horizon)
     session = db_session()
     try:
         dataset = _dataset_or_404(session, request.dataset_id)
 
+        version_label = (
+            dataset.version if request.dataset_version == "unknown" else request.dataset_version
+        )
+
         def task() -> dict[str, Any]:
             if request.model_name.lower() in {"quantile", "quantile_direct", "lightgbm_quantile"}:
                 result = run_probabilistic_experiment(
+                    **_run_scope(dataset.dataset_id),
                     root=dataset.root_path,
                     dataset_id=dataset.dataset_id,
-                    dataset_version=request.dataset_version,
+                    dataset_version=version_label,
                     building_id=request.building_id,
                     horizon_name=request.horizon,
                     lookback_hours=request.lookback_hours,
@@ -396,9 +433,10 @@ def run_experiment(request: ExperimentRunRequest, background_tasks: BackgroundTa
                 )
             else:
                 result = run_training_experiment(
+                    **_run_scope(dataset.dataset_id),
                     root=dataset.root_path,
                     dataset_id=dataset.dataset_id,
-                    dataset_version=request.dataset_version,
+                    dataset_version=version_label,
                     building_id=request.building_id,
                     model_name=request.model_name,
                     horizon_name=request.horizon,
@@ -547,6 +585,7 @@ def compare_experiments(request: CompareRequest) -> dict[str, Any]:
 @app.post("/api/experiments/robustness", response_model=JobResponse)
 def run_robustness(request: RobustnessRequest, background_tasks: BackgroundTasks) -> JobResponse:
     _require_energy_measurement(request)
+    _reject_oversized_forest(request.model_name, request.horizon)
     # The shared service is intentionally queued; the actual metric run uses
     # the same registered data path and corruption configuration as the CLI.
     session = db_session()
@@ -574,6 +613,7 @@ def run_robustness(request: RobustnessRequest, background_tasks: BackgroundTasks
             background_tasks,
             lambda: _run_and_persist(
                 lambda: run_robustness_experiment(
+                    **_run_scope(dataset.dataset_id),
                     root=dataset.root_path,
                     dataset_id=dataset.dataset_id,
                     dataset_version=dataset.version,
@@ -598,6 +638,7 @@ def run_robustness(request: RobustnessRequest, background_tasks: BackgroundTasks
 @app.post("/api/experiments/transfer", response_model=JobResponse)
 def run_transfer(request: TransferRequest, background_tasks: BackgroundTasks) -> JobResponse:
     _require_energy_measurement(request)
+    _reject_oversized_forest(request.model_name, request.horizon)
     session = db_session()
     try:
         dataset = _dataset_or_404(session, request.dataset_id)
@@ -607,6 +648,7 @@ def run_transfer(request: TransferRequest, background_tasks: BackgroundTasks) ->
                 from campus_forecast.services import run_leave_one_building_out_suite
 
                 return run_leave_one_building_out_suite(
+                    **_run_scope(dataset.dataset_id),
                     root=dataset.root_path,
                     dataset_id=dataset.dataset_id,
                     dataset_version=dataset.version,
@@ -622,6 +664,7 @@ def run_transfer(request: TransferRequest, background_tasks: BackgroundTasks) ->
                 )
             return _run_and_persist(
                 lambda: run_transfer_experiment(
+                    **_run_scope(dataset.dataset_id),
                     root=dataset.root_path,
                     dataset_id=dataset.dataset_id,
                     dataset_version=dataset.version,
@@ -783,7 +826,9 @@ def download_report(experiment_id: str) -> FileResponse:
         raise HTTPException(status_code=400, detail="Unsafe report path") from exc
     if not path.exists():
         raise HTTPException(status_code=404, detail="Report has not been generated")
-    return FileResponse(path, media_type="text/html", filename=path.name)
+    return FileResponse(
+        path, media_type="text/html", filename=path.name, content_disposition_type="inline"
+    )
 
 
 def run() -> None:

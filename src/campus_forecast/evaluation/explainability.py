@@ -110,13 +110,18 @@ def explain_checkpoint(payload: dict, *, horizon_step: int = 1, seed: int = 42) 
             orient="records"
         )
     except ValueError:
-        result["limitations"].append("Tree impurity importance unsupported by this estimator")
+        result["limitations"].append("This is not a tree model, so split-based importance is unavailable")
     try:
         attribution = shap_feature_importance(estimator, scaled, names)
         attribution["mean_abs_shap"] *= target_span
         result["shap"] = attribution.to_dict(orient="records")
     except Exception as exc:
-        result["limitations"].append(f"Tree SHAP unavailable: {type(exc).__name__}: {exc}")
+        reason = (
+            "it supports tree models only"
+            if not result["feature_importance"]
+            else f"{type(exc).__name__}: {exc}"
+        )
+        result["limitations"].append(f"SHAP unavailable: {reason}")
     prediction = wrapped.predict(raw)[:, h]
     clean_error = float(np.mean(np.abs(targets - prediction)))
     rng = np.random.default_rng(seed)

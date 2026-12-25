@@ -437,3 +437,126 @@ def test_spread_sample_covers_the_whole_period() -> None:
     assert len(sample) == 64
     assert sample["x"].iloc[0] == 0 and sample["x"].iloc[-1] == 999
     assert len(services_module.spread_sample(pd.DataFrame({"x": range(5)}))) == 5
+
+
+MEASUREMENT = {
+    "source_unit": "W",
+    "semantics": "instantaneous_power",
+    "expected_interval_minutes": 10,
+}
+
+
+def test_dashboard_runs_never_reach_the_study_test_period(monkeypatch) -> None:
+    from campus_forecast.api import main
+
+    calls = {}
+
+    def record(name):
+        def run(**kwargs):
+            calls[name] = kwargs
+            raise RuntimeError("stop before training")
+
+        return run
+
+    for name in (
+        "run_training_experiment",
+        "run_probabilistic_experiment",
+        "run_occupancy_experiment",
+        "run_robustness_experiment",
+        "run_transfer_experiment",
+    ):
+        monkeypatch.setattr(main, name, record(name))
+    monkeypatch.setattr(
+        services_module, "run_leave_one_building_out_suite", record("suite"), raising=True
+    )
+    session = db_session()
+    upsert = main.upsert_dataset
+    upsert(
+        session, dataset_id="i_blend", identifier="x", version="v7", root_path=".", audit={}
+    )
+    session.close()
+    body = {"dataset_id": "i_blend", "building_id": "acb", "energy_measurement": MEASUREMENT}
+    transfer = body | {"target_building": "acb", "feature_configuration": "B_energy_calendar"}
+    client = TestClient(app)
+    for path, payload in (
+        ("/api/energy/predict", body),
+        ("/api/experiments/probabilistic", body),
+        ("/api/occupancy/train", body),
+        ("/api/experiments/robustness", body),
+        ("/api/experiments/transfer", transfer),
+        ("/api/experiments/transfer", transfer | {"all_folds": True}),
+    ):
+        response = client.post(path, json=payload)
+        assert response.status_code == 200, (path, response.text)
+    assert len(calls) == 6
+    for name, kwargs in calls.items():
+        end = pd.Timestamp(kwargs["analysis_period"][1])
+        assert end < pd.Timestamp("2017-07-25", tz="Asia/Kolkata"), name
+        assert kwargs["dataset_version"] == "v7", name
+
+
+def test_long_random_forests_are_refused_before_they_exhaust_memory() -> None:
+    client = TestClient(app)
+    body = {
+        "building_id": "acb",
+        "model_name": "random_forest",
+        "horizon": "24h",
+        "energy_measurement": MEASUREMENT,
+    }
+    for path in ("/api/energy/predict", "/api/experiments/run", "/api/experiments/robustness"):
+        response = client.post(path, json=body)
+        assert response.status_code == 422
+        assert "LightGBM" in response.json()["detail"]
+
+
+def test_auditing_again_keeps_the_dataset_version(tmp_path, monkeypatch) -> None:
+    from campus_forecast.api import main
+
+    monkeypatch.setattr(main.settings, "data_root", tmp_path)
+    monkeypatch.setattr(main.settings, "artifact_root", tmp_path / "artifacts")
+    source = tmp_path / "source"
+    source.mkdir()
+    _write_dataset(source)
+    client = TestClient(app)
+    body = {"root_path": str(source), "dataset_id": "kept", "energy_measurement": MEASUREMENT}
+    assert client.post("/api/datasets/audit", json=body | {"dataset_version": "v1"}).is_success
+    assert client.post("/api/datasets/audit", json=body).is_success
+    saved = next(row for row in client.get("/api/datasets").json() if row["dataset_id"] == "kept")
+    assert saved["version"] == "v1"
+
+
+def test_experiments_run_one_at_a_time() -> None:
+    import threading
+    import time
+
+    from campus_forecast.api.jobs import Job, JobStore
+
+    store, active, most = JobStore(), [], []
+
+    def task():
+        active.append(1)
+        most.append(len(active))
+        time.sleep(0.02)
+        active.pop()
+
+    for name in "abc":
+        store._jobs[name] = Job(job_id=name)
+    threads = [threading.Thread(target=store._run, args=(name, task)) for name in "abc"]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert max(most) == 1
+    assert all(store.as_dict(name)["status"] == "completed" for name in "abc")
+
+
+def test_linear_steps_fitted_together_match_separate_fits() -> None:
+    from sklearn.linear_model import LinearRegression
+
+    from campus_forecast.models.baselines import sklearn_model_suite
+
+    rng = np.random.default_rng(0)
+    x, y = rng.normal(size=(200, 6)), rng.normal(size=(200, 4))
+    model = sklearn_model_suite(random_state=0)["linear_regression"].fit(x, y)
+    separate = [LinearRegression().fit(x, y[:, step]).predict(x) for step in range(4)]
+    np.testing.assert_allclose(model.predict(x), np.column_stack(separate))
